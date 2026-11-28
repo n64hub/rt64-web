@@ -1260,6 +1260,28 @@ namespace RT64 {
 
             const interop::RSPViewport &viewport = viewportStack[viewportStackSize - 1];
             const FixedRect viewportClipRect = viewport.rect(clipRatios.data());
+#       if RT64_DRAW_PAST_SIDES
+            // RT64_DRAW_PAST_SIDES: a triangle wholly beside the scissor, left or right of it within its own width and
+            // across its rows, counts as the column at the scissor's edge nearest it. The box is the game's 4:3 one,
+            // and a picture RT64 draws wider (Aspect Ratio Expand) shows such a triangle past 4:3's side, but a pass
+            // made only of them had an empty drawColorRect and wasn't drawn: Mario Party 2's runners leaving a board's
+            // opening parade, drawn in an RSP task of their own with their shadows in another, vanished one by one
+            // as each passed wholly out of 4:3, short of the window's edge, and left their shadows running on.
+            if (!unprojectable) {
+                const FixedRect inside = viewportClipRect.intersection(scissorRect);
+                const int32_t insideWidth = inside.lrx - inside.ulx;
+                if (!inside.isNull() && (insideWidth > 0) && (drawRect.uly < inside.lry) && (drawRect.lry > inside.uly)) {
+                    if ((drawRect.lrx <= inside.ulx) && (drawRect.lrx > (inside.ulx - insideWidth))) {
+                        drawRect.ulx = inside.ulx;
+                        drawRect.lrx = inside.ulx + 4;
+                    }
+                    else if ((drawRect.ulx >= inside.lrx) && (drawRect.ulx < (inside.lrx + insideWidth))) {
+                        drawRect.ulx = inside.lrx - 4;
+                        drawRect.lrx = inside.lrx;
+                    }
+                }
+            }
+#       endif
             drawRect = viewportClipRect.intersection(scissorRect.intersection(drawRect));
             if (!drawRect.isNull()) {
                 fbPair.drawColorRect.merge(drawRect);
