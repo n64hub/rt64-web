@@ -4,6 +4,11 @@
 
 #include "rt64_framebuffer_renderer.h"
 
+#if RT64_COPLANAR_OVERLAYS
+#   include <unordered_map>
+#   include <unordered_set>
+#endif
+
 #include "../include/rt64_extended_gbi.h"
 
 #include "common/rt64_elapsed_timer.h"
@@ -16,11 +21,6 @@
 
 #include "rt64_descriptor_sets.h"
 #include "rt64_render_worker.h"
-
-#if RT64_COPLANAR_OVERLAYS
-#   include <unordered_map>
-#   include <unordered_set>
-#endif
 
 // TODO: Move to shared.
 
