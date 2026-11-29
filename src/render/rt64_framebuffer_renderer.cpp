@@ -4,11 +4,6 @@
 
 #include "rt64_framebuffer_renderer.h"
 
-#if RT64_COPLANAR_OVERLAYS
-#   include <unordered_map>
-#   include <unordered_set>
-#endif
-
 #include "../include/rt64_extended_gbi.h"
 
 #include "common/rt64_elapsed_timer.h"
@@ -677,7 +672,7 @@ namespace RT64 {
                 }
 #               endif
 #               if RT64_COPLANAR_OVERLAYS
-                if (triangles.overlayDepth > 0.0f) {
+                if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && (triangles.overlayDepth > 0.0f)) {
                     viewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - triangles.overlayDepth);
                 }
 #               endif
@@ -1587,55 +1582,13 @@ namespace RT64 {
         const interop::float2 halfPixelOffset = { 1.0f / framebuffer.viewport.width, -1.0f / framebuffer.viewport.height };
         const float middleViewport = (wideWidth / 2.0f) - (originalWidth / 2.0f);
         const float extOriginPercentage = p.extAspectPercentage;
+#   if RT64_COPLANAR_OVERLAYS
+        // The opaque triangles this pair has drawn so far, that a later call's may lie over (rt64_coplanar_overlays.h).
+        CoplanarOverlays coplanarOverlays;
+#   endif
         uint32_t vertexTestZFaceIndicesStart = 0;
         int32_t vertexTestZCallIndex = -1;
         RenderViewport viewportClip;
-#   if RT64_COPLANAR_OVERLAYS
-        // The screen positions (x, y and depth, bit for bit) of the corners of the triangles this pair's opaque draws
-        // that write depth have drawn so far, each with the triangles it is a corner of (RT64_COPLANAR_OVERLAYS).
-        std::unordered_multimap<uint64_t, uint32_t> depthCorners;
-        // Those triangles: their corners' screen positions, and the overlay depth their call was drawn with.
-        struct DepthTriangle {
-            float x[3];
-            float y[3];
-            float overlayDepth;
-        };
-
-        std::vector<DepthTriangle> depthTriangleList;
-        // And of those triangles themselves, whatever order their corners come in.
-        std::unordered_set<uint64_t> depthTriangles;
-        auto cornerKey = [&](uint32_t vertexIndex) {
-            const hlslpp::float3 &s = drawData.posScreen[vertexIndex];
-            const float c[3] = { float(s[0]), float(s[1]), float(s[2]) };
-            uint32_t bits[3];
-            memcpy(bits, c, sizeof(bits));
-            uint64_t h = 0x9E3779B97F4A7C15ULL;
-            for (uint32_t b : bits) {
-                h ^= b;
-                h *= 0x100000001B3ULL;
-                h ^= h >> 29;
-            }
-
-            return h;
-        };
-
-        auto triangleKey = [](uint64_t a, uint64_t b, uint64_t c) {
-            if (a > b) std::swap(a, b);
-            if (b > c) std::swap(b, c);
-            if (a > b) std::swap(a, b);
-            uint64_t h = a;
-            h = (h ^ (b + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2))) * 0x100000001B3ULL;
-            h = (h ^ (c + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2))) * 0x100000001B3ULL;
-            return h;
-        };
-
-        auto insideTriangle = [](const DepthTriangle &t, float px, float py) {
-            const float d0 = (t.x[1] - t.x[0]) * (py - t.y[0]) - (t.y[1] - t.y[0]) * (px - t.x[0]);
-            const float d1 = (t.x[2] - t.x[1]) * (py - t.y[1]) - (t.y[2] - t.y[1]) * (px - t.x[1]);
-            const float d2 = (t.x[0] - t.x[2]) * (py - t.y[2]) - (t.y[0] - t.y[2]) * (px - t.x[2]);
-            return ((d0 > 0.0f) && (d1 > 0.0f) && (d2 > 0.0f)) || ((d0 < 0.0f) && (d1 < 0.0f) && (d2 < 0.0f));
-        };
-#   endif
         for (uint32_t pr = 0; (pr < fbPair.projectionCount) && (globalCallIndex < p.maxGameCall); pr++) {
             const Projection &proj = fbPair.projections[pr];
             if (proj.scissorRect.isNull()) {
@@ -1828,15 +1781,19 @@ namespace RT64 {
                         triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
                         triangles.postBlendDitherNoise = false;
-#                   if RT64_COPLANAR_OVERLAYS
-                        triangles.overlayDepth = 0.0f;
-#                   endif
 
                         float invRatioScale = 1.0f / aspectRatioScale;
                         float horizontalMisalignment = 0.0f;
                         switch (proj.type) {
                         case Projection::Type::Perspective:
                         case Projection::Type::Orthographic: {
+#                       if RT64_COPLANAR_OVERLAYS
+                            // How much nearer this call draws for lying over an earlier one's corners (rt64_coplanar_overlays.h),
+                            // read only for indexed triangles. The scale sizes it to a render pixel, before a screen cover's
+                            // stretch (RT64_STRETCH_SCREEN_COVERS, below), so the cover's slope is measured as if unstretched.
+                            triangles.overlayDepth = coplanarOverlays.draw(drawData, call, triangles.vertexTestZ || p.drawsNothing,
+                                p.resolutionScale.x * triangles.screenScale.x, p.resolutionScale.y * triangles.screenScale.y);
+#                       endif
 #                       if RT64_STRETCH_SCREEN_COVERS
                             // A screen cover (RSP::drawIndexedTri) in a perspective viewport widened to the picture (its
                             // projInvRatioScale 1 in a picture wider than 4:3, drawn at a screen scale of 1) is stretched
@@ -1850,125 +1807,6 @@ namespace RT64 {
                             instanceDrawCall.type = InstanceDrawCall::Type::IndexedTriangles;
                             triangles.indexStart = triangles.vertexTestZ ? vertexTestZFaceIndicesStart : call.meshDesc.faceIndicesStart;
                             invRatioScale = projInvRatioScale;
-#                       if RT64_COPLANAR_OVERLAYS
-                            // RT64_COPLANAR_OVERLAYS: a game can lay a second opaque layer over a surface from the same
-                            // corners, triangulated another way (Excitebike 64's track walls, a texture over another). Where
-                            // the layers meet, their depths differ only by how each triangle rounds them, so the strict depth
-                            // test lets the first layer through the second in a fine hatch that crawls as the camera moves,
-                            // over many pixels at a high resolution. The console's test is as strict inside a pixel both cover
-                            // (ParaLLEl-RDP's depth_test.h), but at its own resolution. A call with a triangle that shares a
-                            // corner with one an earlier opaque call that wrote depth drew, and lies over it (a point inside
-                            // it, its middle or one nearer a corner, is inside the earlier one), is drawn nearer by a render
-                            // pixel of its steepest triangle's depth slope, on top of what the call it lies over was drawn
-                            // nearer by, so that a third layer covers the second as well. Nothing it draws moves more than
-                            // about a render pixel against anything else. A triangle the earlier call drew itself, the same
-                            // three corners, isn't one: drawn again it has the same depths at every pixel, so the strict test
-                            // hides it everywhere, on the console too, and a game can draw one that way that it means not to
-                            // show.
-                            triangles.overlayDepth = 0.0f;
-                            const interop::OtherMode overlayOtherMode = call.shaderDesc.otherMode;
-                            const bool opaqueDepth = overlayOtherMode.zCmp() && (overlayOtherMode.cycleType() != G_CYC_COPY) &&
-                                (overlayOtherMode.zSource() != G_ZS_PRIM) && ((overlayOtherMode.zMode() == ZMODE_OPA) || (overlayOtherMode.zMode() == ZMODE_INTER));
-                            if (opaqueDepth && !triangles.vertexTestZ && !p.drawsNothing) {
-                                const uint32_t indexEnd = call.meshDesc.faceIndicesStart + call.callDesc.triangleCount * 3;
-                                if (indexEnd <= drawData.faceIndices.size()) {
-                                    const float scaleX = p.resolutionScale.x * triangles.screenScale.x;
-                                    const float scaleY = p.resolutionScale.y * triangles.screenScale.y;
-                                    bool overlays = false;
-                                    float slope = 0.0f;
-                                    float underDepth = 0.0f;
-                                    for (uint32_t i = call.meshDesc.faceIndicesStart; i < indexEnd; i += 3) {
-                                        const uint32_t v[3] = { drawData.faceIndices[i], drawData.faceIndices[i + 1], drawData.faceIndices[i + 2] };
-                                        if ((v[0] >= drawData.posScreen.size()) || (v[1] >= drawData.posScreen.size()) || (v[2] >= drawData.posScreen.size())) {
-                                            continue;
-                                        }
-
-                                        // A triangle that meets the earlier layer at a corner may lie over it, and its
-                                        // depth slope counts toward how much nearer: the triangles of a layer with more
-                                        // corners than the other lie over it with one or two corners of their own.
-                                        const uint64_t k[3] = { cornerKey(v[0]), cornerKey(v[1]), cornerKey(v[2]) };
-                                        const uint32_t shared = uint32_t((depthCorners.find(k[0]) != depthCorners.end()) + (depthCorners.find(k[1]) != depthCorners.end()) +
-                                            (depthCorners.find(k[2]) != depthCorners.end()));
-                                        if (shared == 0) {
-                                            continue;
-                                        }
-
-                                        if (depthTriangles.count(triangleKey(k[0], k[1], k[2])) == 0) {
-                                            // It lies over an earlier triangle it shares a corner with where a point
-                                            // inside it, its middle or one nearer a corner, is inside that triangle: one
-                                            // laid beside earlier triangles only meets them.
-                                            float px[4], py[4];
-                                            for (uint32_t j = 0; j < 2; j++) {
-                                                const float c0 = float(drawData.posScreen[v[0]][j]), c1 = float(drawData.posScreen[v[1]][j]), c2 = float(drawData.posScreen[v[2]][j]);
-                                                float *out = (j == 0) ? px : py;
-                                                out[0] = (c0 + c1 + c2) / 3.0f;
-                                                out[1] = (4.0f * c0 + c1 + c2) / 6.0f;
-                                                out[2] = (c0 + 4.0f * c1 + c2) / 6.0f;
-                                                out[3] = (c0 + c1 + 4.0f * c2) / 6.0f;
-                                            }
-
-                                            for (uint64_t key : k) {
-                                                const auto range = depthCorners.equal_range(key);
-                                                for (auto it = range.first; it != range.second; it++) {
-                                                    const DepthTriangle &under = depthTriangleList[it->second];
-                                                    for (uint32_t j = 0; j < 4; j++) {
-                                                        if (insideTriangle(under, px[j], py[j])) {
-                                                            overlays = true;
-                                                            underDepth = std::max(underDepth, under.overlayDepth);
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // The triangle's depth slope a render pixel across and down, from its corners'
-                                        // native screen positions. One that covers less than a render pixel is left out:
-                                        // seen edge on, its slope is no measure of the surface's.
-                                        const hlslpp::float3 &a = drawData.posScreen[v[0]];
-                                        const hlslpp::float3 &b = drawData.posScreen[v[1]];
-                                        const hlslpp::float3 &c = drawData.posScreen[v[2]];
-                                        const float abx = (float(b[0]) - float(a[0])) * scaleX, aby = (float(b[1]) - float(a[1])) * scaleY, abz = float(b[2]) - float(a[2]);
-                                        const float acx = (float(c[0]) - float(a[0])) * scaleX, acy = (float(c[1]) - float(a[1])) * scaleY, acz = float(c[2]) - float(a[2]);
-                                        const float area = abx * acy - aby * acx;
-                                        if (std::abs(area) < 2.0f) {
-                                            continue;
-                                        }
-
-                                        const float dzdx = (abz * acy - aby * acz) / area;
-                                        const float dzdy = (abx * acz - abz * acx) / area;
-                                        slope = std::max(slope, std::max(std::abs(dzdx), std::abs(dzdy)));
-                                    }
-
-                                    // At least a few steps of 32-bit depth near its far end, and never more than a
-                                    // 16384th of the range over the layer under it, whatever a triangle's slope says,
-                                    // nor more than a 1024th in all, however many layers are stacked.
-                                    if (overlays && (slope > 0.0f)) {
-                                        triangles.overlayDepth = std::min(underDepth + std::clamp(slope, 1.0f / 1048576.0f, 1.0f / 16384.0f), 1.0f / 1024.0f);
-                                    }
-                                }
-                            }
-
-                            if (opaqueDepth && overlayOtherMode.zUpd() && !triangles.vertexTestZ && !p.drawsNothing) {
-                                const uint32_t indexEnd = call.meshDesc.faceIndicesStart + call.callDesc.triangleCount * 3;
-                                for (uint32_t i = call.meshDesc.faceIndicesStart; (i + 2 < indexEnd) && (i + 2 < drawData.faceIndices.size()); i += 3) {
-                                    const uint32_t v[3] = { drawData.faceIndices[i], drawData.faceIndices[i + 1], drawData.faceIndices[i + 2] };
-                                    if ((v[0] < drawData.posScreen.size()) && (v[1] < drawData.posScreen.size()) && (v[2] < drawData.posScreen.size())) {
-                                        const uint64_t k[3] = { cornerKey(v[0]), cornerKey(v[1]), cornerKey(v[2]) };
-                                        DepthTriangle depthTriangle;
-                                        for (uint32_t j = 0; j < 3; j++) {
-                                            depthTriangle.x[j] = float(drawData.posScreen[v[j]][0]);
-                                            depthTriangle.y[j] = float(drawData.posScreen[v[j]][1]);
-                                            depthCorners.emplace(k[j], uint32_t(depthTriangleList.size()));
-                                        }
-
-                                        depthTriangle.overlayDepth = triangles.overlayDepth;
-                                        depthTriangleList.push_back(depthTriangle);
-                                        depthTriangles.insert(triangleKey(k[0], k[1], k[2]));
-                                    }
-                                }
-                            }
-#                       endif
                             break;
                         }
                         case Projection::Type::Rectangle: {

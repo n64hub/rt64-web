@@ -9,6 +9,10 @@
 #include "render/rt64_shader_common.h"
 #include "shared/rt64_rsp_vertex_test_z.h"
 
+#if RT64_COPLANAR_OVERLAYS
+#   include "render/rt64_coplanar_overlays.h"
+#endif
+
 namespace RT64 {
     struct InstanceDrawCall {
         enum class Type {
@@ -44,7 +48,7 @@ namespace RT64 {
 #           endif
 #           if RT64_COPLANAR_OVERLAYS
                 // How much nearer than its own depths a call that lays triangles over an earlier call's corners draws
-                // (RT64_COPLANAR_OVERLAYS), in the depth range's units, or 0.
+                // (RT64_COPLANAR_OVERLAYS), in the depth range's units, or 0. Set and read only for indexed triangles.
                 float overlayDepth;
 #           endif
                 uint32_t indexStart;
