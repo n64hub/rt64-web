@@ -1137,6 +1137,65 @@ namespace RT64 {
             curOwn[c] = ((c < head) && (c != p)) ? prevRects.size() : p;
         }
 
+        // Two moves alike, of rects of a's size: within 3/8 of its longer side each way together, or a quarter of the
+        // move, where a view turning in perspective moves what is nearer the screen's edge farther.
+        auto movesAlike = [](const DrawCall &a, int32_t dx, int32_t dy, int32_t nx, int32_t ny) {
+            const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
+            const int32_t alikeBy = std::max(std::max(side * 3 / 8, (abs(dx) + abs(dy)) / 4), 8);
+            return (abs(nx - dx) + abs(ny - dy)) <= alikeBy;
+        };
+
+        // Farther than its longer side, less than four times it each way, a textured rect pairs with its own where it
+        // drew the same picture (the same textures, size and scale, the same texels at its corners) and the rect of its
+        // size and scale nearest it on the screen drew its own's picture too and moved alike (movesAlike): sprites of
+        // one thing that the game moves together faster than their size are each the same sprite moved, not one gone
+        // and another come. Of its size, not its look, since a few of a set can each be the only one of their picture.
+        // Mario Party 2's tree room draws a tree's apples as sprites 24 pixels by 26, in no order of where they hang,
+        // some of them of a picture no other apple on the screen has, and as the view turns from one tree to the next
+        // they move 26 to 64 pixels a game frame, farther nearer the screen's edge: each was left unpaired, held still
+        // in the frames between and stepped once a game frame against the tree turning under it. A rect come in the
+        // place of one gone (a particle in a slot) moved by another amount than those beside it, so it is still drawn
+        // where the game put it.
+        auto farMove = [&](size_t r, int32_t &dx, int32_t &dy) {
+            const size_t own = curOwn[r];
+            if (own >= prevRects.size()) {
+                return false;
+            }
+
+            const DrawCall &a = *curRects[r].call;
+            const DrawCall &b = *prevRects[own].call;
+            if (!sameTextures(a, b) || !sameCorners(curRects[r], prevRects[own], false)) {
+                return false;
+            }
+
+            const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly) * 4;
+            dx = a.gameRect.ulx - b.gameRect.ulx;
+            dy = a.gameRect.uly - b.gameRect.uly;
+            return (abs(dx) < side) && (abs(dy) < side);
+        };
+
+        auto movedWithRun = [&](size_t r) {
+            int32_t dx = 0, dy = 0;
+            if (untextured || !farMove(r, dx, dy)) {
+                return false;
+            }
+
+            const DrawCall &a = *curRects[r].call;
+            int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+            for (size_t n = 0; n < curRects.size(); n++) {
+                const DrawCall &c = *curRects[n].call;
+                const int32_t distance = abs(c.gameRect.ulx - a.gameRect.ulx) + abs(c.gameRect.uly - a.gameRect.uly);
+                int32_t nx = 0, ny = 0;
+                if ((n != r) && (distance < nearest) && sameSize(c, a) && (c.rectDsdx == a.rectDsdx) && (c.rectDtdy == a.rectDtdy) && farMove(n, nx, ny)) {
+                    nearest = distance;
+                    nearX = nx;
+                    nearY = ny;
+                }
+            }
+
+            return (nearest < INT32_MAX) && movesAlike(a, dx, dy, nearX, nearY);
+        };
+
         thread_local std::vector<size_t> curFound;
         curFound.assign(curRects.size(), prevRects.size());
 
@@ -1406,7 +1465,7 @@ namespace RT64 {
             const size_t own = curOwn[r];
             if (own < prevRects.size()) {
                 const DrawCall &ownCall = *prevRects[own].call;
-                if (!prevUsed[own] && ((movedLess(curCall, ownCall) && sameTextures(curCall, ownCall)) || onlyOneFar(curRects[r], own))) {
+                if (!prevUsed[own] && ((movedLess(curCall, ownCall) && sameTextures(curCall, ownCall)) || onlyOneFar(curRects[r], own) || movedWithRun(r))) {
                     curFound[r] = own;
                     prevUsed[own] = true;
                 }
@@ -1530,11 +1589,17 @@ namespace RT64 {
         // as a column of a dozen and more puffs, one born at the bottom as one goes at the top every few game frames,
         // and the frames between slid a puff or two 8 to 19 pixels up or down the column, or two past each other, as
         // the rest drifted a pixel or stayed, so the column stepped once a game frame. Text is drawn a glyph at a time,
-        // and three of a glyph one after another are of one word, which moves whole.
+        // and three of a glyph one after another are of one word, which moves whole. A rect that moved farther than
+        // its longer side either way and alike (movesAlike) with the one nearest it on the screen of those that moved
+        // alike, out from the middle's, is alike too: a view turning in perspective moves the sprites nearer the
+        // screen's edge farther, and Mario Party 2's tree room left the apples nearer its right edge unpaired, 37 to 64
+        // pixels a game frame where the middle's moved 26 to 30. A particle come in moved unlike the ones beside it, two
+        // come in together are reached from neither, and a slower one (a puff of smoke) is judged by the middle alone.
         if (!untextured) {
             thread_local std::vector<size_t> runPaired;
             thread_local std::vector<int32_t> runMoveX;
             thread_local std::vector<int32_t> runMoveY;
+            thread_local std::vector<bool> runAlike;
             auto moveOf = [&](size_t r, bool vertical) {
                 const DrawCall &curCall = *curRects[r].call;
                 const DrawCall &prevCall = *prevRects[curFound[r]].call;
@@ -1575,18 +1640,51 @@ namespace RT64 {
                     const DrawCall &first = *curRects[start].call;
                     const int32_t side = std::max(first.gameRect.lrx - first.gameRect.ulx, first.gameRect.lry - first.gameRect.uly);
                     const int32_t strayBy = std::max(side * 3 / 8, 8);
-                    auto strays = [&](size_t r) {
-                        return (abs(moveOf(r, false) - middleX) + abs(moveOf(r, true) - middleY)) > strayBy;
-                    };
-
+                    // Alike, moved within strayBy of the middle move, or alike (movesAlike) with the rect alike nearest
+                    // it on the screen, out from the middle's a rect at a time, for one that moved farther than its side.
+                    runAlike.assign(n, false);
                     size_t alike = 0;
-                    for (size_t r : runPaired) {
-                        alike += strays(r) ? 0 : 1;
+                    for (size_t i = 0; i < n; i++) {
+                        const size_t r = runPaired[i];
+                        runAlike[i] = (abs(moveOf(r, false) - middleX) + abs(moveOf(r, true) - middleY)) <= strayBy;
+                        alike += runAlike[i] ? 1 : 0;
                     }
 
-                    if ((alike * 2) > n) {
-                        for (size_t r : runPaired) {
-                            if (strays(r) && !curInRow[r]) {
+                    const size_t middleAlike = alike;
+                    bool grew = (alike > 0) && (alike < n);
+                    while (grew) {
+                        grew = false;
+                        for (size_t i = 0; i < n; i++) {
+                            if (runAlike[i] || ((abs(moveOf(runPaired[i], false)) < side) && (abs(moveOf(runPaired[i], true)) < side))) {
+                                continue;
+                            }
+
+                            const DrawCall &a = *curRects[runPaired[i]].call;
+                            int32_t nearest = INT32_MAX;
+                            size_t closest = i;
+                            for (size_t k = 0; k < n; k++) {
+                                const DrawCall &c = *curRects[runPaired[k]].call;
+                                const int32_t distance = abs(c.gameRect.ulx - a.gameRect.ulx) + abs(c.gameRect.uly - a.gameRect.uly);
+                                if (runAlike[k] && (distance < nearest)) {
+                                    nearest = distance;
+                                    closest = k;
+                                }
+                            }
+
+                            if ((closest != i) && movesAlike(a, moveOf(runPaired[i], false), moveOf(runPaired[i], true),
+                                moveOf(runPaired[closest], false), moveOf(runPaired[closest], true)))
+                            {
+                                runAlike[i] = true;
+                                alike++;
+                                grew = true;
+                            }
+                        }
+                    }
+
+                    if ((middleAlike * 2) > n) {
+                        for (size_t i = 0; i < n; i++) {
+                            const size_t r = runPaired[i];
+                            if (!runAlike[i] && !curInRow[r]) {
                                 curFound[r] = prevRects.size();
                             }
                         }
