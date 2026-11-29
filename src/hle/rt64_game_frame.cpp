@@ -727,8 +727,9 @@ namespace RT64 {
     // drew them, before the enhancement that moves an edge within a pixel of the scissor's onto it (rect.fixRectLR): it
     // grows or shrinks a rect by a pixel in the frames its edge passes the scissor's, and a glyph that changed size
     // there paired with its shadow, the same glyph drawn a pixel aside, so the frames between drew the line a pixel to
-    // the side. Last, a strip still unpaired that the frame before drew nothing of slides with the strip of its
-    // panorama it adjoins (below). A rect's edge that came onto the scissor's from inside it, where the game cuts it as
+    // the side. One still unpaired that meets rects of its picture which moved alike moves with them, and last, a
+    // strip still unpaired that the frame before drew nothing of slides with the strip of its panorama it adjoins
+    // (both below). A rect's edge that came onto the scissor's from inside it, where the game cuts it as
     // the panorama moves on, is held there in the frames between, its texels moving with its other edge, as at an edge
     // that stayed: the strip of Mario Golf's hills under one that has just left the picture over the top as the camera
     // pitches down, drawn between where its top was and the scissor, showed the clear color's dark blue in the
@@ -1965,6 +1966,114 @@ namespace RT64 {
             }
 
             tileInterpolationUsed = true;
+        }
+
+        // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, each rect it meets
+        // so that has a move (paired, or given one here) having moved that edge by the same amount, and itself the
+        // same amount along it, is a part of the same picture that the game redrew in its place, a hash of its own,
+        // and moves with the rest: left where the game put it, the frames between drew the rects it meets part of a
+        // step from it, and what lies behind showed in the gap. Mario Party's Crazy Cutters shakes its four quadrants
+        // a pixel or two each game frame as it reveals the cut, each quadrant ten strips 12 rows high, and the strips
+        // the crack had just been drawn into paired with nothing, so at 120 Hz a dark line half a row high showed at
+        // their joins. A rect it meets that paired and stayed counts as one that moved by nothing; amounts that differ,
+        // a rect it meets that moved its other edges along that one by another amount, or none that moved, leave it
+        // where the game put it. A rect given a move passes it on to an unpaired one it meets. Its edge on the
+        // scissor's stays there.
+        if (anyMoved && anyUnpaired) {
+            auto moveOfCall = [&](const DrawCall &call) {
+                return (call.callIndex < workloadMap.rectMoves.size()) ? workloadMap.rectMoves[call.callIndex] : hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f);
+            };
+
+            thread_local std::vector<bool> curFollows;
+            curFollows.assign(curRects.size(), false);
+            auto hasMove = [&](size_t q) {
+                return (curFound[q] < prevRects.size()) || curFollows[q] || (curInRow[q] && (curRowMove[q] != 0));
+            };
+
+            // How q meets r: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to its left.
+            auto meets = [](const DrawCall &r, const DrawCall &q) {
+                if ((r.rectDsdx != q.rectDsdx) || (r.rectDtdy != q.rectDtdy)) {
+                    return 0;
+                }
+
+                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx)) {
+                    if (abs(q.gameRect.uly - r.gameRect.lry) <= 4) {
+                        return 1;
+                    }
+
+                    if (abs(q.gameRect.lry - r.gameRect.uly) <= 4) {
+                        return 2;
+                    }
+                }
+
+                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry)) {
+                    if (abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) {
+                        return 3;
+                    }
+
+                    if (abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) {
+                        return 4;
+                    }
+                }
+
+                return 0;
+            };
+
+            bool followed = true;
+            while (followed) {
+                followed = false;
+                for (size_t r = 0; r < curRects.size(); r++) {
+                    const DrawCall &curCall = *curRects[r].call;
+                    if (hasMove(r) || (curCall.rect.lrx <= curCall.rect.ulx) || (curCall.rect.lry <= curCall.rect.uly)) {
+                        continue;
+                    }
+
+                    bool agree = true;
+                    size_t votes = 0;
+                    float voteX = 0.0f, voteY = 0.0f;
+                    for (size_t q = 0; (q < curRects.size()) && agree; q++) {
+                        const int side = (q == r) ? 0 : meets(curCall, *curRects[q].call);
+                        if ((side == 0) || !hasMove(q)) {
+                            continue;
+                        }
+
+                        const hlslpp::float4 m = moveOfCall(*curRects[q].call);
+                        const bool vertical = (side <= 2);
+                        float x, y;
+                        if (vertical) {
+                            agree = (float(m.x) == float(m.z));
+                            x = float(m.x);
+                            y = (side == 1) ? float(m.y) : float(m.w);
+                        }
+                        else {
+                            agree = (float(m.y) == float(m.w));
+                            x = (side == 3) ? float(m.x) : float(m.z);
+                            y = float(m.y);
+                        }
+
+                        agree = agree && ((votes == 0) || ((x == voteX) && (y == voteY)));
+                        voteX = x;
+                        voteY = y;
+                        votes++;
+                    }
+
+                    if (!agree || (votes == 0) || ((voteX == 0.0f) && (voteY == 0.0f))) {
+                        continue;
+                    }
+
+                    const FixedRect &rect = curCall.rect;
+                    const FixedRect &scissor = curCall.scissorRect;
+                    if (workloadMap.rectMoves.size() <= curCall.callIndex) {
+                        workloadMap.rectMoves.resize(curCall.callIndex + 1, hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f));
+                    }
+
+                    workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(
+                        (rect.ulx <= (scissor.ulx + 4)) ? 0.0f : voteX, (rect.uly <= (scissor.uly + 4)) ? 0.0f : voteY,
+                        (rect.lrx >= (scissor.lrx - 4)) ? 0.0f : voteX, (rect.lry >= (scissor.lry - 4)) ? 0.0f : voteY);
+                    curFollows[r] = true;
+                    followed = true;
+                }
+            }
         }
 
         // A strip of a panorama that the frame before drew nothing of, lying wholly past the screen's edge, has no rect
