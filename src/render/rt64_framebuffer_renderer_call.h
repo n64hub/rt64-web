@@ -42,6 +42,11 @@ namespace RT64 {
                 // The depth a G_ZS_PRIM draw's viewport range is narrowed to (RT64_EXACT_PRIM_DEPTH), or -1.
                 float primDepth;
 #           endif
+#           if RT64_COPLANAR_OVERLAYS
+                // How much nearer than its own depths a call that lays triangles over an earlier call's corners draws
+                // (RT64_COPLANAR_OVERLAYS), in the depth range's units, or 0.
+                float overlayDepth;
+#           endif
                 uint32_t indexStart;
                 uint32_t faceCount;
                 bool vertexTestZ : 1;
