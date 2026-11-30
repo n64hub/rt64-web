@@ -528,9 +528,8 @@ namespace RT64 {
         RenderDescriptorSet *descRealFbSet = framebuffer.descRealFbSet->get();
         RenderDescriptorSet *descDummyFbSet = framebuffer.descDummyFbSet->get();
         const RenderDescriptorSet *previousDrawTextureSet = nullptr;
-#   if RT64_EXACT_PRIM_DEPTH || RT64_COPLANAR_OVERLAYS
-        float previousMinDepth = -1.0f;
-        float previousMaxDepth = -1.0f;
+#   if RT64_EXACT_PRIM_DEPTH
+        float previousPrimDepth = -1.0f;
 #   endif
 
         auto switchToGraphicsPipeline = [&]() {
@@ -538,9 +537,8 @@ namespace RT64 {
             previousVertexTestZ = false;
             previousPipeline = nullptr;
             previousScissor = RenderRect();
-#       if RT64_EXACT_PRIM_DEPTH || RT64_COPLANAR_OVERLAYS
-            previousMinDepth = -1.0f;
-            previousMaxDepth = -1.0f;
+#       if RT64_EXACT_PRIM_DEPTH
+            previousPrimDepth = -1.0f;
 #       endif
             worker->commandList->setGraphicsPipelineLayout(rendererPipelineLayout);
             worker->commandList->setGraphicsDescriptorSet(descCommonSet->get(), 0);
@@ -571,6 +569,26 @@ namespace RT64 {
 
         uint32_t firstInstance = 0;
         auto drawCallTriangles = [&](const InstanceDrawCall &drawCall) {
+#       if RT64_COPLANAR_OVERLAYS
+            // A coplanar overlay's depth range ends its overlay depth short of the one the loop below set, so it draws
+            // that much nearer at the far end and less the nearer the camera (RT64_COPLANAR_OVERLAYS), and that range is
+            // set back after it. Here rather than in the loop, whose lines game ports' own patches change.
+            if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && (drawCall.triangles.overlayDepth > 0.0f)) {
+                RenderViewport viewport = framebuffer.viewport;
+#           if RT64_EXACT_PRIM_DEPTH
+                if (drawCall.triangles.primDepth >= 0.0f) {
+                    viewport.minDepth = drawCall.triangles.primDepth;
+                    viewport.maxDepth = drawCall.triangles.primDepth;
+                }
+#           endif
+                RenderViewport overlayViewport = viewport;
+                overlayViewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - drawCall.triangles.overlayDepth);
+                worker->commandList->setViewports(overlayViewport);
+                worker->commandList->drawIndexedInstanced(drawCall.triangles.faceCount * 3, 1, drawCall.triangles.indexStart, 0, firstInstance);
+                worker->commandList->setViewports(viewport);
+                return;
+            }
+#       endif
             if (drawCall.type == InstanceDrawCall::Type::IndexedTriangles) {
                 worker->commandList->drawIndexedInstanced(drawCall.triangles.faceCount * 3, 1, drawCall.triangles.indexStart, 0, firstInstance);
             }
@@ -660,26 +678,17 @@ namespace RT64 {
                 firstInstance = i;
 #           endif
 
-#           if RT64_EXACT_PRIM_DEPTH || RT64_COPLANAR_OVERLAYS
-                // A G_ZS_PRIM draw's depth range has no height (RT64_EXACT_PRIM_DEPTH), a coplanar overlay's ends its
-                // overlay depth short of the framebuffer's, so it draws that much nearer at the far end and less the
-                // nearer the camera (RT64_COPLANAR_OVERLAYS), and every other draw's is the framebuffer's whole range.
-                RenderViewport viewport = framebuffer.viewport;
-#               if RT64_EXACT_PRIM_DEPTH
-                if (triangles.primDepth >= 0.0f) {
-                    viewport.minDepth = triangles.primDepth;
-                    viewport.maxDepth = triangles.primDepth;
-                }
-#               endif
-#               if RT64_COPLANAR_OVERLAYS
-                if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && (triangles.overlayDepth > 0.0f)) {
-                    viewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - triangles.overlayDepth);
-                }
-#               endif
-                if ((previousMinDepth != viewport.minDepth) || (previousMaxDepth != viewport.maxDepth)) {
+#           if RT64_EXACT_PRIM_DEPTH
+                // A G_ZS_PRIM draw's depth range has no height, every other draw's is the framebuffer's whole range.
+                if (previousPrimDepth != triangles.primDepth) {
+                    RenderViewport viewport = framebuffer.viewport;
+                    if (triangles.primDepth >= 0.0f) {
+                        viewport.minDepth = triangles.primDepth;
+                        viewport.maxDepth = triangles.primDepth;
+                    }
+
                     worker->commandList->setViewports(viewport);
-                    previousMinDepth = viewport.minDepth;
-                    previousMaxDepth = viewport.maxDepth;
+                    previousPrimDepth = triangles.primDepth;
                 }
 #           endif
 
