@@ -696,7 +696,8 @@ namespace RT64 {
     // above it, its own cut strip being nearer. That is the rect itself, cut to another size, with the same texels at
     // a corner each way, which the last pass pairs; another glyph of a font page as near isn't. A rect drawn in the
     // same place in both frames' order of rects, the frames having drawn the same ones in the same order before and
-    // after it, pairs with that one alone, in every pass, or with none (but by place first
+    // after it, pairs with that one alone, in every pass, or with none (but by place first, or by the move it shares
+    // with look-alikes that moved together, below, or
     // when another rect now stands in that one's place with its look, the same things drawn in another order): a
     // glyph of a line of text the game slides faster than a glyph's size a game frame paired with the same letter of
     // another word, or its shadow's, so the frames between drew those letters a few pixels from the rest. When every corner's
@@ -1443,6 +1444,154 @@ namespace RT64 {
             }
         }
 
+        // Look-alikes that moved together pair by the move they share: where three or more textured rects still
+        // unpaired drew the same textures at the same size and scale, the move (in quarter pixels, less than their
+        // longer side each way) that takes the most of them onto a rect of the frame before with their look, within an
+        // eighth of the move or a pixel, and the least far off in all, then the least, is the one they share when more
+        // than half of them, and three or more, are taken onto one. Each then pairs with its own where the move takes
+        // it there, and the rest, nearest first, each with the rect the move takes it nearest, within a quarter of the
+        // move or two pixels; one the move takes onto none is left to the passes below. A particle system draws its
+        // particles in the order of their slots and puts a new one in the slot of one gone, so where particles came or
+        // went a rect's own is another particle, and a particle that moved farther than the particles are apart is
+        // nearest another: Excitebike 64 draws the smoke over a campfire as a column of 14 to 18 puffs, 20 pixels by
+        // 12 and 3 pixels apart, one born at the bottom as one goes at the top every few game frames, and as the bike
+        // turns the camera moves the column up to 9 pixels a game frame. Its own or the nearest look-alike was a puff
+        // beside it for up to 8 of the column's puffs a game frame, left unpaired (the stray in a run, below) and drawn
+        // where the game put it as the rest glided, so the column's puffs flickered at the game's rate: 430 of 1921
+        // in the game frames where the column moved 2 pixels or more (a camera cut's, which interpolates nothing, left
+        // out). With the move its look-alikes share, 17 of 733 there. Sprites that moved farther than their side have
+        // no such move (movedLess) and pair below, as before, and so does dust of the same texture elsewhere on the
+        // screen, moved otherwise.
+        if (!untextured) {
+            thread_local std::vector<size_t> groupCur;
+            thread_local std::vector<size_t> groupPrev;
+            thread_local std::vector<std::pair<int32_t, int32_t>> groupMoves;
+            thread_local std::vector<bool> curGrouped;
+            curGrouped.assign(curRects.size(), false);
+
+            // How far a rect of this frame, moved back by a move, lands from one of the frame before.
+            auto offBy = [&](size_t c, size_t j, int32_t mx, int32_t my) {
+                const DrawCall &a = *curRects[c].call;
+                const DrawCall &b = *prevRects[j].call;
+                return abs(a.gameRect.ulx - mx - b.gameRect.ulx) + abs(a.gameRect.uly - my - b.gameRect.uly);
+            };
+
+            for (size_t r = 0; r < curRects.size(); r++) {
+                if (curGrouped[r] || (curFound[r] < prevRects.size()) || curInRow[r]) {
+                    continue;
+                }
+
+                curGrouped[r] = true;
+                groupPrev.clear();
+                for (size_t j = 0; j < prevRects.size(); j++) {
+                    if (!prevUsed[j] && sameTextures(*curRects[r].call, *prevRects[j].call)) {
+                        groupPrev.push_back(j);
+                    }
+                }
+
+                if (groupPrev.size() < 3) {
+                    continue;
+                }
+
+                const DrawCall &model = *prevRects[groupPrev[0]].call;
+                groupCur.clear();
+                groupCur.push_back(r);
+                for (size_t c = r + 1; c < curRects.size(); c++) {
+                    if (!curGrouped[c] && (curFound[c] == prevRects.size()) && !curInRow[c] && sameTextures(*curRects[c].call, model)) {
+                        curGrouped[c] = true;
+                        groupCur.push_back(c);
+                    }
+                }
+
+                // A few dozen at most: each move is tried on every rect of the group against every one of the frame before.
+                if ((groupCur.size() < 3) || ((groupCur.size() * groupPrev.size()) > 1024)) {
+                    continue;
+                }
+
+                groupMoves.clear();
+                for (size_t c : groupCur) {
+                    for (size_t j : groupPrev) {
+                        const DrawCall &a = *curRects[c].call;
+                        const DrawCall &b = *prevRects[j].call;
+                        if (movedLess(a, b)) {
+                            groupMoves.emplace_back(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.uly - b.gameRect.uly);
+                        }
+                    }
+                }
+
+                std::sort(groupMoves.begin(), groupMoves.end());
+                groupMoves.erase(std::unique(groupMoves.begin(), groupMoves.end()), groupMoves.end());
+                size_t bestTaken = 0;
+                int64_t bestOff = 0;
+                int32_t bestSize = 0, bestX = 0, bestY = 0;
+                for (const std::pair<int32_t, int32_t> &move : groupMoves) {
+                    const int32_t size = abs(move.first) + abs(move.second);
+                    const int32_t takenBy = std::max(4, size / 8);
+                    size_t taken = 0;
+                    int64_t off = 0;
+                    for (size_t c : groupCur) {
+                        int32_t least = INT32_MAX;
+                        for (size_t j : groupPrev) {
+                            least = std::min(least, offBy(c, j, move.first, move.second));
+                        }
+
+                        if (least <= takenBy) {
+                            taken++;
+                            off += least;
+                        }
+                    }
+
+                    if ((taken > bestTaken) || ((taken == bestTaken) && ((off < bestOff) || ((off == bestOff) && (size < bestSize))))) {
+                        bestTaken = taken;
+                        bestOff = off;
+                        bestSize = size;
+                        bestX = move.first;
+                        bestY = move.second;
+                    }
+                }
+
+                if ((bestTaken < 3) || ((bestTaken * 2) <= groupCur.size())) {
+                    continue;
+                }
+
+                const int32_t ownBy = std::max(4, bestSize / 8);
+                for (size_t c : groupCur) {
+                    const size_t own = curOwn[c];
+                    if ((own < prevRects.size()) && !prevUsed[own] && sameTextures(*curRects[c].call, *prevRects[own].call) && (offBy(c, own, bestX, bestY) <= ownBy)) {
+                        curFound[c] = own;
+                        prevUsed[own] = true;
+                    }
+                }
+
+                const int32_t pairBy = std::max(8, bestSize / 4);
+                while (true) {
+                    int32_t least = pairBy + 1;
+                    size_t leastC = 0, leastJ = 0;
+                    for (size_t c : groupCur) {
+                        if (curFound[c] < prevRects.size()) {
+                            continue;
+                        }
+
+                        for (size_t j : groupPrev) {
+                            const int32_t off = prevUsed[j] ? INT32_MAX : offBy(c, j, bestX, bestY);
+                            if (off < least) {
+                                least = off;
+                                leastC = c;
+                                leastJ = j;
+                            }
+                        }
+                    }
+
+                    if (least > pairBy) {
+                        break;
+                    }
+
+                    curFound[leastC] = leastJ;
+                    prevUsed[leastJ] = true;
+                }
+            }
+        }
+
         for (size_t r = 0; r < curRects.size(); r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
@@ -1588,7 +1737,8 @@ namespace RT64 {
         // particles came or went the nearest look-alike is often another: Excitebike 64 draws the smoke over a campfire
         // as a column of a dozen and more puffs, one born at the bottom as one goes at the top every few game frames,
         // and the frames between slid a puff or two 8 to 19 pixels up or down the column, or two past each other, as
-        // the rest drifted a pixel or stayed, so the column stepped once a game frame. Text is drawn a glyph at a time,
+        // the rest drifted a pixel or stayed, so the column stepped once a game frame (those puffs pair first, by the
+        // move the column's look-alikes share, above). Text is drawn a glyph at a time,
         // and three of a glyph one after another are of one word, which moves whole. A rect that moved farther than
         // its longer side either way and alike (movesAlike) with the one nearest it on the screen of those that moved
         // alike, out from the middle's, is alike too: a view turning in perspective moves the sprites nearer the
