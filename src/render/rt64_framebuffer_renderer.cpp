@@ -197,9 +197,6 @@ namespace RT64 {
     
     void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, const RenderMultisampling &multisampling) {
         instanceDrawCallVector.clear();
-#   if RT64_COPLANAR_OVERLAYS
-        coplanarRunVector.clear();
-#   endif
         hitGroupVector.clear();
         renderIndicesVector.clear();
         rspSmoothNormalVector.clear();
@@ -1608,7 +1605,12 @@ namespace RT64 {
         const float extOriginPercentage = p.extAspectPercentage;
 #   if RT64_COPLANAR_OVERLAYS
         // The opaque triangles this pair has drawn so far, that a later call's may lie over (rt64_coplanar_overlays.h).
+        // The runs of the calls with layers of their own go with the frame's draw calls, from its first pair on. Here
+        // rather than in resetFramebuffers, whose lines game ports' own patches change.
         CoplanarOverlays coplanarOverlays;
+        if (instanceDrawCallVector.empty()) {
+            coplanarRunVector.clear();
+        }
 #   endif
         uint32_t vertexTestZFaceIndicesStart = 0;
         int32_t vertexTestZCallIndex = -1;

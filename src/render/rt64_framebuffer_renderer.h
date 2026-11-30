@@ -67,9 +67,6 @@ namespace RT64 {
         uint32_t textureCacheGlobalVersion = 0;
         bool textureCacheReplacementMapEnabled = false;
         std::vector<InstanceDrawCall> instanceDrawCallVector;
-#   if RT64_COPLANAR_OVERLAYS
-        std::vector<CoplanarOverlays::Run> coplanarRunVector;
-#   endif
         std::vector<RenderPipelineProgram> hitGroupVector;
         std::vector<interop::RenderIndices> renderIndicesVector;
         std::vector<DynamicTextureView> dynamicTextureViewVector;
@@ -101,6 +98,11 @@ namespace RT64 {
         std::vector<uint32_t> descriptorTextureVersions;
         uint32_t descriptorTextureGlobalVersion = 0;
         bool descriptorTextureReplacementMapEnabled = false;
+#   if RT64_COPLANAR_OVERLAYS
+        // The runs of the frame's draw calls with layers of their own (rt64_coplanar_overlays.h), apart from the
+        // members above, whose lines game ports' own patches change.
+        std::vector<CoplanarOverlays::Run> coplanarRunVector;
+#   endif
 
         // Without descriptor indexing, in place of descTextureSet (see perDrawTextures() in rt64_descriptor_sets.h).
         // A stamp is unique to each time a texture was put at an index, so a set is rewritten when a texture it holds
