@@ -111,8 +111,11 @@ namespace RT64 {
             // and kept its textures; empty past the last that moved.
             std::vector<hlslpp::float4> rectMoves;
 
-            // RT64_SKIP_CAMERA_CUTS: a camera of the workload's cut to another shot (isCameraCut()), so its rects pair
-            // with none of the frame before either.
+            // RT64_SKIP_CAMERA_CUTS: the calls of the workload's scenes whose camera was judged for a cut (isCameraCut())
+            // and of those whose camera cut, and whether the workload cut to another shot, the scenes that cut drawing
+            // more than half of the calls judged, so its rects pair with none of the frame before either.
+            uint32_t callsJudged = 0;
+            uint32_t callsCut = 0;
             bool cameraCut = false;
 
             std::vector<ViewProjectionMap> viewProjections;

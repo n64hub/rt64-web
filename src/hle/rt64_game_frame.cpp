@@ -2482,6 +2482,8 @@ namespace RT64 {
             GameFrameMap::WorkloadMap &workloadMap = frameMap.workloads[curWorkloadIndex];
             workloadMap.prevWorkloadIndex = drawnPair.second;
             workloadMap.mapped = true;
+            workloadMap.callsJudged = 0;
+            workloadMap.callsCut = 0;
             workloadMap.cameraCut = false;
 
             Workload &curWorkload = workloadQueue.workloads[curWorkloadIndex];
@@ -2631,6 +2633,22 @@ namespace RT64 {
         matchScenes(perspectiveScenes, prevFrame.perspectiveScenes);
         matchScenes(orthographicScenes, prevFrame.orthographicScenes);
 
+#if RT64_SKIP_CAMERA_CUTS
+        // A workload cut to another shot where the scenes whose camera cut draw more than half of the calls of those
+        // judged: a cut moves the camera the workload's world is seen through, and its scene draws most of what is
+        // drawn. A scene's own camera that cut alone pairs nothing of that scene and leaves the rest, its rects among
+        // them: Excitebike 64 draws each rider under a projection of its own, and a few times a race one or two of its
+        // 7-10 jumped 30-72 near plane distances in a game frame where the others went on at 1-10, so the workload's
+        // rects, the Desert's campfire smoke among them, were drawn without the frames between and the smoke jumped a
+        // game frame's move in one. Those scenes drew 3-10% of the calls judged, and the scenes of its cuts from one shot
+        // to another before the race all of them. Weighed by calls, not cameras, so a camera that holds still on a model
+        // of its own beside a world that cut doesn't hold the cut back.
+        for (const std::pair<uint32_t, uint32_t> &drawnPair : drawnPairs) {
+            GameFrameMap::WorkloadMap &workloadMap = frameMap.workloads[drawnPair.first];
+            workloadMap.cameraCut = (workloadMap.callsCut * 2) > workloadMap.callsJudged;
+        }
+#endif
+
         if (!workloadsModified.empty()) {
             thread_local std::vector<BufferUploader::Upload> uploads;
             uploads.clear();
@@ -2698,6 +2716,13 @@ namespace RT64 {
 #if RT64_SKIP_CAMERA_CUTS
         CameraMove worldStepCamera;
         uint32_t worldStepViewProjIndex = UINT32_MAX;
+
+        // What the scene's camera weighs in the workload's cut: the calls the scene draws.
+        uint32_t sceneCalls = 0;
+        for (const GameIndices::Projection &curProjIndices : curScene.projections) {
+            const Workload &curWorkload = workloadQueue.workloads[curProjIndices.workloadIndex];
+            sceneCalls += curWorkload.fbPairs[curProjIndices.fbPairIndex].projections[curProjIndices.projectionIndex].gameCallCount;
+        }
 #endif
 
         // Build a multimap with all potential compatibilities between draw calls in the projections.
@@ -2775,8 +2800,13 @@ namespace RT64 {
                             if (isCameraCut(move.turnCosine, move.step, prevEyeStep)) {
                                 viewProjMap.mapped = false;
                                 viewProjMap.rigidBody = RigidBody();
-                                firstCurWorkloadMap.cameraCut = true;
+                                firstCurWorkloadMap.callsJudged += sceneCalls;
+                                firstCurWorkloadMap.callsCut += sceneCalls;
                                 return;
+                            }
+
+                            if (move.step >= 0.0f) {
+                                firstCurWorkloadMap.callsJudged += sceneCalls;
                             }
 
                             // A camera whose eye the view leaves at the world's origin: its step is read from the
@@ -3009,6 +3039,7 @@ namespace RT64 {
         if (worldStepViewProjIndex != UINT32_MAX) {
             GameFrameMap::ViewProjectionMap &viewProjMap = firstCurWorkloadMap.viewProjections[worldStepViewProjIndex];
             viewProjMap.eyeStep = worldEyeStep(matchCandidates, firstCurWorkload.drawData, firstPrevWorkload.drawData, worldStepCamera.rotation, worldStepCamera.nearDistance);
+            firstCurWorkloadMap.callsJudged += sceneCalls;
             if ((viewProjMap.eyeStep >= 0.0f) && isCameraCut(worldStepCamera.turnCosine, viewProjMap.eyeStep, -1.0f)) {
                 for (const GameIndices::Projection &curProjIndices : curScene.projections) {
                     const Workload &curWorkload = workloadQueue.workloads[curProjIndices.workloadIndex];
@@ -3018,7 +3049,7 @@ namespace RT64 {
                     curViewProjMap.rigidBody = RigidBody();
                 }
 
-                firstCurWorkloadMap.cameraCut = true;
+                firstCurWorkloadMap.callsCut += sceneCalls;
                 return;
             }
         }
