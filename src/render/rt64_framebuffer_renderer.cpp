@@ -197,6 +197,9 @@ namespace RT64 {
     
     void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, const RenderMultisampling &multisampling) {
         instanceDrawCallVector.clear();
+#   if RT64_COPLANAR_OVERLAYS
+        coplanarRunVector.clear();
+#   endif
         hitGroupVector.clear();
         renderIndicesVector.clear();
         rspSmoothNormalVector.clear();
@@ -572,8 +575,9 @@ namespace RT64 {
 #       if RT64_COPLANAR_OVERLAYS
             // A coplanar overlay's depth range ends its overlay depth short of the one the loop below set, so it draws
             // that much nearer at the far end and less the nearer the camera (RT64_COPLANAR_OVERLAYS), and that range is
-            // set back after it. Here rather than in the loop, whose lines game ports' own patches change.
-            if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && (drawCall.triangles.overlayDepth > 0.0f)) {
+            // set back after it. A call with layers of its own is drawn a run at a time, each run its own overlay depth.
+            // Here rather than in the loop, whose lines game ports' own patches change.
+            if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && ((drawCall.triangles.overlayDepth > 0.0f) || (drawCall.triangles.overlayRunCount > 0))) {
                 RenderViewport viewport = framebuffer.viewport;
 #           if RT64_EXACT_PRIM_DEPTH
                 if (drawCall.triangles.primDepth >= 0.0f) {
@@ -582,9 +586,20 @@ namespace RT64 {
                 }
 #           endif
                 RenderViewport overlayViewport = viewport;
-                overlayViewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - drawCall.triangles.overlayDepth);
-                worker->commandList->setViewports(overlayViewport);
-                worker->commandList->drawIndexedInstanced(drawCall.triangles.faceCount * 3, 1, drawCall.triangles.indexStart, 0, firstInstance);
+                if (drawCall.triangles.overlayRunCount > 0) {
+                    for (uint32_t r = 0; r < drawCall.triangles.overlayRunCount; r++) {
+                        const CoplanarOverlays::Run &run = coplanarRunVector[drawCall.triangles.overlayRunStart + r];
+                        overlayViewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - run.overlayDepth);
+                        worker->commandList->setViewports(overlayViewport);
+                        worker->commandList->drawIndexedInstanced(run.faceCount * 3, 1, drawCall.triangles.indexStart + run.indexOffset, 0, firstInstance);
+                    }
+                }
+                else {
+                    overlayViewport.maxDepth = std::max(viewport.minDepth, viewport.maxDepth - drawCall.triangles.overlayDepth);
+                    worker->commandList->setViewports(overlayViewport);
+                    worker->commandList->drawIndexedInstanced(drawCall.triangles.faceCount * 3, 1, drawCall.triangles.indexStart, 0, firstInstance);
+                }
+
                 worker->commandList->setViewports(viewport);
                 return;
             }
@@ -1801,7 +1816,8 @@ namespace RT64 {
                             // read only for indexed triangles. The scale sizes it to a render pixel, before a screen cover's
                             // stretch (RT64_STRETCH_SCREEN_COVERS, below), so the cover's slope is measured as if unstretched.
                             triangles.overlayDepth = coplanarOverlays.draw(drawData, call, triangles.vertexTestZ || p.drawsNothing,
-                                p.resolutionScale.x * triangles.screenScale.x, p.resolutionScale.y * triangles.screenScale.y);
+                                p.resolutionScale.x * triangles.screenScale.x, p.resolutionScale.y * triangles.screenScale.y,
+                                coplanarRunVector, triangles.overlayRunStart, triangles.overlayRunCount);
 #                       endif
 #                       if RT64_STRETCH_SCREEN_COVERS
                             // A screen cover (RSP::drawIndexedTri) in a perspective viewport widened to the picture (its

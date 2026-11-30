@@ -50,6 +50,11 @@ namespace RT64 {
                 // How much nearer than its own depths a call that lays triangles over an earlier call's corners draws
                 // (RT64_COPLANAR_OVERLAYS), in the depth range's units, or 0. Set and read only for indexed triangles.
                 float overlayDepth;
+
+                // A call with layers of its own is drawn in runs instead, each its own overlay depth: overlayRunCount of
+                // them, from overlayRunStart in the renderer's coplanarRunVector, or none.
+                uint32_t overlayRunStart;
+                uint32_t overlayRunCount;
 #           endif
                 uint32_t indexStart;
                 uint32_t faceCount;

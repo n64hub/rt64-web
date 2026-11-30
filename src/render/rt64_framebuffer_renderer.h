@@ -67,6 +67,9 @@ namespace RT64 {
         uint32_t textureCacheGlobalVersion = 0;
         bool textureCacheReplacementMapEnabled = false;
         std::vector<InstanceDrawCall> instanceDrawCallVector;
+#   if RT64_COPLANAR_OVERLAYS
+        std::vector<CoplanarOverlays::Run> coplanarRunVector;
+#   endif
         std::vector<RenderPipelineProgram> hitGroupVector;
         std::vector<interop::RenderIndices> renderIndicesVector;
         std::vector<DynamicTextureView> dynamicTextureViewVector;
