@@ -102,6 +102,9 @@ namespace RT64 {
         // The runs of the frame's draw calls with layers of their own (rt64_coplanar_overlays.h), apart from the
         // members above, whose lines game ports' own patches change.
         std::vector<CoplanarOverlays::Run> coplanarRunVector;
+
+        // Each framebuffer pair's overlays, kept from the first present that draws its workload for the ones after it.
+        CoplanarOverlayPairs coplanarOverlayPairs;
 #   endif
 
         // Without descriptor indexing, in place of descTextureSet (see perDrawTextures() in rt64_descriptor_sets.h).

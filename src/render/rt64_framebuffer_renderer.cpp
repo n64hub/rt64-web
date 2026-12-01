@@ -1604,10 +1604,11 @@ namespace RT64 {
         const float middleViewport = (wideWidth / 2.0f) - (originalWidth / 2.0f);
         const float extOriginPercentage = p.extAspectPercentage;
 #   if RT64_COPLANAR_OVERLAYS
-        // The opaque triangles this pair has drawn so far, that a later call's may lie over (rt64_coplanar_overlays.h).
-        // The runs of the calls with layers of their own go with the frame's draw calls, from its first pair on. Here
-        // rather than in resetFramebuffers, whose lines game ports' own patches change.
-        CoplanarOverlays coplanarOverlays;
+        // The opaque triangles this pair has drawn so far, that a later call's may lie over (rt64_coplanar_overlays.h),
+        // kept with what each call got for the presents after this one that draw the same workload. The runs of the
+        // calls with layers of their own go with the frame's draw calls, from its first pair on. Here rather than in
+        // resetFramebuffers, whose lines game ports' own patches change.
+        CoplanarOverlayPair &coplanarOverlays = coplanarOverlayPairs.begin(p.curWorkload->workloadId, p.fbPairIndex);
         if (instanceDrawCallVector.empty()) {
             coplanarRunVector.clear();
         }

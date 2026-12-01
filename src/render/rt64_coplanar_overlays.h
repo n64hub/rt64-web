@@ -24,7 +24,10 @@
 //
 // The framebuffer renderer keeps one of these for each framebuffer pair it draws, asks it for each triangle call's
 // overlay depth (InstanceDrawCall's overlayDepth) and, for a call with layers of its own, its runs (overlayRunStart and
-// overlayRunCount, in the renderer's coplanarRunVector), and pulls each one's viewport's far end in by it. The code is here,
+// overlayRunCount, in the renderer's coplanarRunVector), and pulls each one's viewport's far end in by it. It keeps what
+// each call got for the presents after the first that draw the same workload (CoplanarOverlayPair, below): a game frame
+// is presented several times at a display's rate, and working it out again at each cost a page most of its presents.
+// The corners are kept in flat maps (CoplanarCornerMap), which allocate nothing once grown. The code is here,
 // not in rt64_framebuffer_renderer.cpp, so that the lines it adds there are few, and stay off the ones a game's own
 // change to that file is likely to touch.
 
@@ -33,8 +36,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "hle/rt64_game_call.h"
@@ -42,6 +43,79 @@
 #include "shared/rt64_f3d_defines.h"
 
 namespace RT64 {
+    // A multimap of 64-bit keys, already hashes, to triangle indices, in two flat arrays that keep their memory when
+    // cleared, so a frame's corners cost no allocations once the first frames have grown them. A key's values come in
+    // no particular order.
+    struct CoplanarCornerMap {
+        struct Entry {
+            uint64_t key;
+            uint32_t value;
+            uint32_t next; // The bucket's next entry, plus one, or 0.
+        };
+
+        std::vector<uint32_t> heads; // Each bucket's first entry, plus one, or 0: a power of two of them.
+        std::vector<Entry> entries;
+
+        static size_t bucket(uint64_t key, size_t mask) {
+            return size_t((key ^ (key >> 32)) & mask);
+        }
+
+        // Empties it, with buckets for at least expected entries.
+        void clear(size_t expected = 0) {
+            size_t count = 64;
+            while (count < expected * 2) {
+                count *= 2;
+            }
+
+            heads.assign(count, 0);
+            entries.clear();
+        }
+
+        void insert(uint64_t key, uint32_t value) {
+            if ((entries.size() + 1) * 2 > heads.size()) {
+                heads.assign(std::max(heads.size() * 2, size_t(64)), 0);
+                const size_t mask = heads.size() - 1;
+                for (uint32_t e = 0; e < uint32_t(entries.size()); e++) {
+                    uint32_t &head = heads[bucket(entries[e].key, mask)];
+                    entries[e].next = head;
+                    head = e + 1;
+                }
+            }
+
+            uint32_t &head = heads[bucket(key, heads.size() - 1)];
+            entries.push_back({ key, value, head });
+            head = uint32_t(entries.size());
+        }
+
+        // Calls visit(value) for each value of the key.
+        template<typename Visit>
+        void forEach(uint64_t key, Visit &&visit) const {
+            if (heads.empty()) {
+                return;
+            }
+
+            for (uint32_t e = heads[bucket(key, heads.size() - 1)]; e != 0; e = entries[e - 1].next) {
+                if (entries[e - 1].key == key) {
+                    visit(entries[e - 1].value);
+                }
+            }
+        }
+
+        bool contains(uint64_t key) const {
+            if (heads.empty()) {
+                return false;
+            }
+
+            for (uint32_t e = heads[bucket(key, heads.size() - 1)]; e != 0; e = entries[e - 1].next) {
+                if (entries[e - 1].key == key) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    };
+
     struct CoplanarOverlays {
         // An opaque triangle that wrote depth: its corners' screen positions, and the overlay depth it was drawn with.
         struct Triangle {
@@ -69,15 +143,15 @@ namespace RT64 {
 
         // The call's triangles so far, and their corners' keys, each with the triangles it is a corner of.
         std::vector<CallTriangle> callTriangles;
-        std::unordered_multimap<uint64_t, uint32_t> callCorners;
+        CoplanarCornerMap callCorners;
 
         // The screen positions (x, y and depth, bit for bit) of the corners of the triangles the pair's opaque draws that
         // write depth have drawn so far, each with the triangles it is a corner of.
-        std::unordered_multimap<uint64_t, uint32_t> corners;
+        CoplanarCornerMap corners;
         std::vector<Triangle> triangles;
 
-        // And of those triangles themselves, whatever order their corners come in.
-        std::unordered_set<uint64_t> triangleKeys;
+        // And of those triangles themselves, whatever order their corners come in (each with a value of 0).
+        CoplanarCornerMap triangleKeys;
 
         static uint64_t cornerKey(const hlslpp::float3 &s) {
             const float c[3] = { float(s[0]), float(s[1]), float(s[2]) };
@@ -152,7 +226,7 @@ namespace RT64 {
             float underDepth = 0.0f;
             uint32_t maxLayer = 0;
             callTriangles.clear();
-            callCorners.clear();
+            callCorners.clear(call.callDesc.triangleCount * 3);
             for (uint32_t i = call.meshDesc.faceIndicesStart; i < indexEnd; i += 3) {
                 const uint32_t v[3] = { drawData.faceIndices[i], drawData.faceIndices[i + 1], drawData.faceIndices[i + 2] };
                 CallTriangle self = {};
@@ -198,11 +272,10 @@ namespace RT64 {
                 const uint64_t selfKey = triangleKey(k[0], k[1], k[2]);
                 if (self.slope > 0.0f) {
                     for (uint64_t key : k) {
-                        const auto range = callCorners.equal_range(key);
-                        for (auto it = range.first; it != range.second; it++) {
-                            const CallTriangle &under = callTriangles[it->second];
+                        callCorners.forEach(key, [&](uint32_t underIndex) {
+                            const CallTriangle &under = callTriangles[underIndex];
                             if ((under.slope <= 0.0f) || (under.layer + 1 <= self.layer) || (triangleKey(under.k[0], under.k[1], under.k[2]) == selfKey)) {
-                                continue;
+                                return;
                             }
 
                             for (uint32_t j = 0; j < 4; j++) {
@@ -211,13 +284,13 @@ namespace RT64 {
                                     break;
                                 }
                             }
-                        }
+                        });
                     }
                 }
 
                 maxLayer = std::max(maxLayer, self.layer);
                 for (uint64_t key : k) {
-                    callCorners.emplace(key, uint32_t(callTriangles.size()));
+                    callCorners.insert(key, uint32_t(callTriangles.size()));
                 }
 
                 callTriangles.push_back(self);
@@ -225,19 +298,17 @@ namespace RT64 {
                 // A triangle that meets the earlier layer at a corner may lie over it, and its depth slope counts toward
                 // how much nearer: the triangles of a layer with more corners than the other lie over it with one or two
                 // corners of their own.
-                const uint32_t shared = uint32_t((corners.find(k[0]) != corners.end()) + (corners.find(k[1]) != corners.end()) +
-                    (corners.find(k[2]) != corners.end()));
+                const uint32_t shared = uint32_t(corners.contains(k[0])) + uint32_t(corners.contains(k[1])) + uint32_t(corners.contains(k[2]));
                 if (shared == 0) {
                     continue;
                 }
 
-                if (triangleKeys.count(selfKey) == 0) {
+                if (!triangleKeys.contains(selfKey)) {
                     // It lies over an earlier triangle it shares a corner with where a point inside it, its middle or one
                     // nearer a corner, is inside that triangle: one laid beside earlier triangles only meets them.
                     for (uint64_t key : k) {
-                        const auto range = corners.equal_range(key);
-                        for (auto it = range.first; it != range.second; it++) {
-                            const Triangle &under = triangles[it->second];
+                        corners.forEach(key, [&](uint32_t underIndex) {
+                            const Triangle &under = triangles[underIndex];
                             for (uint32_t j = 0; j < 4; j++) {
                                 if (inside(under, px[j], py[j])) {
                                     overlays = true;
@@ -245,7 +316,7 @@ namespace RT64 {
                                     break;
                                 }
                             }
-                        }
+                        });
                     }
                 }
 
@@ -285,17 +356,152 @@ namespace RT64 {
                     }
 
                     for (uint32_t j = 0; j < 3; j++) {
-                        corners.emplace(self.k[j], uint32_t(triangles.size()));
+                        corners.insert(self.k[j], uint32_t(triangles.size()));
                     }
 
                     Triangle triangle = self.triangle;
                     triangle.overlayDepth = layerOverlayDepth(overlayDepth, self.layer, layerDepth);
                     triangles.push_back(triangle);
-                    triangleKeys.insert(triangleKey(self.k[0], self.k[1], self.k[2]));
+                    triangleKeys.insert(triangleKey(self.k[0], self.k[1], self.k[2]), 0);
                 }
             }
 
             return overlayDepth;
+        }
+
+        // Forgets every triangle, for a pair drawn again from its first call. The containers keep their memory.
+        void reset() {
+            callTriangles.clear();
+            callCorners.clear();
+            corners.clear();
+            triangles.clear();
+            triangleKeys.clear();
+        }
+    };
+
+    // The overlay depths and runs of one framebuffer pair of one workload, worked out at the first present that draws it
+    // and given again at the presents after it, which draw the same game frame interpolated (RT64 presents a workload at
+    // the display's rate, several times a game frame): what a call gets depends only on the workload's screen positions,
+    // indices and calls, fixed once its RSP work is done, and on the scales and drawsNothing given with it, which are
+    // kept and compared. A call that differs from the one kept at its place in the pair (another scale after a resize, a
+    // workload drawn only up to a call in the debugger) has its own worked out again, after the overlays are brought up
+    // to it by drawing the kept calls before it again.
+    struct CoplanarOverlayPair {
+        struct Call {
+            const GameCall *call;
+            bool drawsNothing;
+            float scaleX;
+            float scaleY;
+            float overlayDepth;
+            uint32_t runStart;
+            uint32_t runCount;
+        };
+
+        uint64_t workloadId = 0;
+        uint32_t fbPairIndex = 0;
+        uint64_t lastUse = 0;
+        std::vector<Call> calls;
+        std::vector<CoplanarOverlays::Run> runs;
+        CoplanarOverlays overlays;
+        std::vector<CoplanarOverlays::Run> replayRuns;
+
+        // How many of the kept calls the overlays have drawn, and the place of this present's next call.
+        uint32_t drawn = 0;
+        uint32_t cursor = 0;
+
+        // Forgets every call, for another workload's pair.
+        void reset(uint64_t newWorkloadId, uint32_t newFbPairIndex) {
+            workloadId = newWorkloadId;
+            fbPairIndex = newFbPairIndex;
+            calls.clear();
+            runs.clear();
+            overlays.reset();
+            drawn = 0;
+            cursor = 0;
+        }
+
+        // CoplanarOverlays::draw(), from what was kept where it can be. The call's runs are added to frameRuns.
+        float draw(const DrawData &drawData, const GameCall &call, bool drawsNothing, float scaleX, float scaleY,
+            std::vector<CoplanarOverlays::Run> &frameRuns, uint32_t &runStart, uint32_t &runCount)
+        {
+            const bool same = (cursor < calls.size()) && (calls[cursor].call == &call) && (calls[cursor].drawsNothing == drawsNothing) &&
+                (calls[cursor].scaleX == scaleX) && (calls[cursor].scaleY == scaleY);
+            if (!same) {
+                // The overlays as the kept calls before this one leave them.
+                if (drawn > cursor) {
+                    overlays.reset();
+                    drawn = 0;
+                }
+
+                for (; drawn < cursor; drawn++) {
+                    const Call &kept = calls[drawn];
+                    uint32_t replayStart, replayCount;
+                    replayRuns.clear();
+                    overlays.draw(drawData, *kept.call, kept.drawsNothing, kept.scaleX, kept.scaleY, replayRuns, replayStart, replayCount);
+                }
+
+                calls.resize(cursor);
+                runs.resize(calls.empty() ? 0 : (calls.back().runStart + calls.back().runCount));
+
+                Call kept = { &call, drawsNothing, scaleX, scaleY, 0.0f, 0, 0 };
+                kept.overlayDepth = overlays.draw(drawData, call, drawsNothing, scaleX, scaleY, runs, kept.runStart, kept.runCount);
+                calls.push_back(kept);
+                drawn++;
+            }
+
+            const Call &kept = calls[cursor];
+            cursor++;
+            runStart = uint32_t(frameRuns.size());
+            runCount = kept.runCount;
+            frameRuns.insert(frameRuns.end(), runs.begin() + kept.runStart, runs.begin() + kept.runStart + kept.runCount);
+            return kept.overlayDepth;
+        }
+    };
+
+    // The pairs of the workloads presented lately, more than a present draws.
+    struct CoplanarOverlayPairs {
+        static constexpr size_t MaxPairs = 32;
+        std::vector<CoplanarOverlayPair> pairs;
+        uint64_t uses = 0;
+
+        // A workload still being recorded has no id yet (0) and grows between draws (the framebuffers State draws to
+        // RDRAM): its pairs are worked out each time, in this one, never kept.
+        CoplanarOverlayPair unrecorded;
+
+        // The pair a workload's framebuffer pair is drawn with, from its first call: the one kept for it, or else the
+        // least lately used one, forgotten.
+        CoplanarOverlayPair &begin(uint64_t workloadId, uint32_t fbPairIndex) {
+            if (workloadId == 0) {
+                unrecorded.reset(0, fbPairIndex);
+                return unrecorded;
+            }
+
+            uses++;
+            CoplanarOverlayPair *pair = nullptr;
+            for (CoplanarOverlayPair &kept : pairs) {
+                if ((kept.workloadId == workloadId) && (kept.fbPairIndex == fbPairIndex)) {
+                    pair = &kept;
+                    break;
+                }
+            }
+
+            if (pair == nullptr) {
+                if (pairs.size() < MaxPairs) {
+                    pairs.emplace_back();
+                    pair = &pairs.back();
+                }
+                else {
+                    pair = &(*std::min_element(pairs.begin(), pairs.end(), [](const CoplanarOverlayPair &a, const CoplanarOverlayPair &b) {
+                        return a.lastUse < b.lastUse;
+                    }));
+                }
+
+                pair->reset(workloadId, fbPairIndex);
+            }
+
+            pair->lastUse = uses;
+            pair->cursor = 0;
+            return *pair;
         }
     };
 }
