@@ -2226,7 +2226,11 @@ namespace RT64 {
         // their joins. A rect it meets that paired and stayed counts as one that moved by nothing; amounts that differ,
         // a rect it meets that moved its other edges along that one by another amount, or none that moved, leave it
         // where the game put it. A rect given a move passes it on to an unpaired one it meets. Its edge on the
-        // scissor's stays there.
+        // scissor's stays there. Only a rect whose texels go on from its own across the edge they share is met so,
+        // one of the same picture: the bottom strips of Crazy Cutters' two lower quadrants, at the same rows when
+        // the quadrants shook alike, met side by side, and the left one, given its move first with its bottom edge
+        // held on the scissor's, outvoted the strip above the right one, which was left where the game put it while
+        // that strip slid: the line again, under the crack, in about one reveal in eight.
         if (anyMoved && anyUnpaired) {
             auto moveOfCall = [&](const DrawCall &call) {
                 return (call.callIndex < workloadMap.rectMoves.size()) ? workloadMap.rectMoves[call.callIndex] : hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2238,28 +2242,55 @@ namespace RT64 {
                 return (curFound[q] < prevRects.size()) || curFollows[q] || (curInRow[q] && (curRowMove[q] != 0));
             };
 
-            // How q meets r: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to its left.
-            auto meets = [](const DrawCall &r, const DrawCall &q) {
+            // The texcoords a rect's corners span: the least s and t, then the most.
+            struct TcSpan {
+                float s0, t0, s1, t1;
+            };
+
+            auto tcSpan = [&](const RectCall &rc) {
+                const float *tc = &curData.triTcFloats[rc.rawVertex * 2];
+                TcSpan span = { tc[0], tc[1], tc[0], tc[1] };
+                for (uint32_t v = 1; v < 6; v++) {
+                    span.s0 = std::min(span.s0, tc[v * 2 + 0]);
+                    span.t0 = std::min(span.t0, tc[v * 2 + 1]);
+                    span.s1 = std::max(span.s1, tc[v * 2 + 0]);
+                    span.t1 = std::max(span.t1, tc[v * 2 + 1]);
+                }
+
+                return span;
+            };
+
+            auto closeTo = [](float a, float b) {
+                return fabsf(a - b) <= 0.25f;
+            };
+
+            // How q meets r, its texels going on from r's: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to
+            // its left.
+            auto meets = [&](const RectCall &rr, const RectCall &qr) {
+                const DrawCall &r = *rr.call;
+                const DrawCall &q = *qr.call;
                 if ((r.rectDsdx != q.rectDsdx) || (r.rectDtdy != q.rectDtdy)) {
                     return 0;
                 }
 
-                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx)) {
-                    if (abs(q.gameRect.uly - r.gameRect.lry) <= 4) {
+                const TcSpan rt = tcSpan(rr);
+                const TcSpan qt = tcSpan(qr);
+                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
+                    if ((abs(q.gameRect.uly - r.gameRect.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
                         return 1;
                     }
 
-                    if (abs(q.gameRect.lry - r.gameRect.uly) <= 4) {
+                    if ((abs(q.gameRect.lry - r.gameRect.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
                         return 2;
                     }
                 }
 
-                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry)) {
-                    if (abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) {
+                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
+                    if ((abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
                         return 3;
                     }
 
-                    if (abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) {
+                    if ((abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
                         return 4;
                     }
                 }
@@ -2280,7 +2311,7 @@ namespace RT64 {
                     size_t votes = 0;
                     float voteX = 0.0f, voteY = 0.0f;
                     for (size_t q = 0; (q < curRects.size()) && agree; q++) {
-                        const int side = (q == r) ? 0 : meets(curCall, *curRects[q].call);
+                        const int side = (q == r) ? 0 : meets(curRects[r], curRects[q]);
                         if ((side == 0) || !hasMove(q)) {
                             continue;
                         }
