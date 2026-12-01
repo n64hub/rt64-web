@@ -138,7 +138,6 @@ namespace RT64 {
         drawCall.rdpParams.envColor = { 0.0f, 0.0f, 0.0f, 0.0f };
         drawCall.rdpParams.fogColor = { 0.0f, 0.0f, 0.0f, 0.0f };
         drawCall.rdpParams.blendColor = { 0.0f, 0.0f, 0.0f, 0.0f };
-        drawCall.rdpParams.decalFront = 0;
         drawCall.cullBothMask = 0;
         drawCall.shadingSmoothMask = 0;
         drawCall.NoN = false;
@@ -504,8 +503,9 @@ namespace RT64 {
         }
 
         if (drawStatus.isChanged(DrawAttribute::ExtendedFlags)) {
+            drawCall.rdpParams.decalFront = rdp->extended.web.decalFront;
+            drawCall.rdpParams.depthGroup = rdp->extended.web.depthGroup;
             drawCall.extendedFlags = rdp->extended.drawExtendedFlags;
-            drawCall.rdpParams.decalFront = drawCall.extendedFlags.decalFront;
         }
 
         drawStatus.clearChanges();

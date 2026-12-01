@@ -80,10 +80,7 @@
 #define G_EX_SETVERTEXSEGMENT_V1        0x000031
 #define G_EX_SETTEXCOORDWRAPPOINT_V1    0x000032
 #define G_EX_SETRECTASPECT_V1           0x000033
-#define G_EX_PUSHDEPTH_V1               0x000034
-#define G_EX_POPDEPTH_V1                0x000035
-#define G_EX_SETDECALFRONT_V1           0x000036
-#define G_EX_MAX                        0x000037
+#define G_EX_MAX                        0x000034
 
 #define G_EX_ORIGIN_NONE            0x800
 #define G_EX_ORIGIN_LEFT            0x0
@@ -512,6 +509,41 @@ typedef union {
         0 \
     )
 
+// The web's own commands (n64hub/rt64-web), numbered from G_EX_WEB_FIRST, apart from upstream's: a game's fork that
+// adds commands of its own after G_EX_MAX, as several do, meets none of these, by number or by line.
+#define G_EX_WEB_FIRST                  0x000100
+#define G_EX_PUSHDEPTH_V1               0x000100
+#define G_EX_POPDEPTH_V1                0x000101
+#define G_EX_SETDECALFRONT_V1           0x000102
+#define G_EX_WEB_MAX                    0x000103
+
+// What is drawn between gEXPushDepth and gEXPopDepth tests and writes depth as usual among itself, but the depth
+// buffer after gEXPopDepth is what it was at gEXPushDepth: a see-through model drawn as a depth pre-pass and then its
+// colour where that depth is its nearest gets one blend a pixel, and what is drawn after it still sees through it as
+// the console draws it. Groups don't nest: only the outermost pair counts.
+#define gEXPushDepth(cmd) \
+    G_EX_COMMAND1(cmd, \
+        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_PUSHDEPTH_V1, 24, 0), \
+        0 \
+    )
+
+#define gEXPopDepth(cmd) \
+    G_EX_COMMAND1(cmd, \
+        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_POPDEPTH_V1, 24, 0), \
+        0 \
+    )
+
+// A decal (ZMODE_DEC) drawn after gEXSetDecalFront(cmd, 1) passes where it is behind the surface under it only within
+// the depth's own precision, not within its slope as well, until gEXSetDecalFront(cmd, 0). The slope lets a decal
+// drawn over a whole model through on its far side where that is close behind the near one, near an edge at a grazing
+// angle, and blends it there twice: a light line, a native pixel wide on the console and as wide at a higher
+// resolution.
+#define gEXSetDecalFront(cmd, front) \
+    G_EX_COMMAND1(cmd, \
+        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_SETDECALFRONT_V1, 24, 0), \
+        PARAM(front, 1, 0) \
+    )
+
 #define gEXPushPrimColor(cmd) \
     G_EX_COMMAND1(cmd, \
         PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_PUSHPRIMCOLOR_V1, 24, 0), \
@@ -580,33 +612,6 @@ typedef union {
     G_EX_COMMAND1(cmd, \
         PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_SETRECTASPECT_V1, 24, 0), \
         PARAM(aspect, 2, 0) \
-    )
-
-// What is drawn between gEXPushDepth and gEXPopDepth tests and writes depth as usual among itself, but the depth
-// buffer after gEXPopDepth is what it was at gEXPushDepth (RT64_DEPTH_GROUPS): a see-through model drawn as a depth
-// pre-pass and then its colour where that depth is its nearest gets one blend a pixel, and what is drawn after it
-// still sees through it as the console draws it. Groups don't nest: only the outermost pair counts.
-#define gEXPushDepth(cmd) \
-    G_EX_COMMAND1(cmd, \
-        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_PUSHDEPTH_V1, 24, 0), \
-        0 \
-    )
-
-#define gEXPopDepth(cmd) \
-    G_EX_COMMAND1(cmd, \
-        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_POPDEPTH_V1, 24, 0), \
-        0 \
-    )
-
-// A decal (ZMODE_DEC) drawn after gEXSetDecalFront(cmd, 1) passes where it is behind the surface under it only within
-// the depth's own precision, not within its slope as well, until gEXSetDecalFront(cmd, 0). The slope lets a decal
-// drawn over a whole model through on its far side where that is close behind the near one, near an edge at a grazing
-// angle, and blends it there twice: a light line, a native pixel wide on the console and as wide at a higher
-// resolution.
-#define gEXSetDecalFront(cmd, front) \
-    G_EX_COMMAND1(cmd, \
-        PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_SETDECALFRONT_V1, 24, 0), \
-        PARAM(front, 1, 0) \
     )
 
 #endif // RT64_EXTENDED_GBI

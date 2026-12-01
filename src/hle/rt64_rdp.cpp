@@ -989,6 +989,26 @@ namespace RT64 {
         }
     }
 
+    void RDP::pushDepth() {
+        if (extended.web.depthGroupNesting++ == 0) {
+            extended.web.depthGroupFlip = !extended.web.depthGroupFlip;
+            extended.web.depthGroup = extended.web.depthGroupFlip ? 2 : 1;
+            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+        }
+    }
+
+    void RDP::popDepth() {
+        if ((extended.web.depthGroupNesting > 0) && (--extended.web.depthGroupNesting == 0)) {
+            extended.web.depthGroup = 0;
+            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+        }
+    }
+
+    void RDP::setDecalFront(bool front) {
+        extended.web.decalFront = front;
+        state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+    }
+
     void RDP::setFogColor(uint32_t color) {
         hlslpp::float4 &fogColor = fogColorStack[fogColorStackSize - 1];
         fogColor.x = ((color >> 24) & 0xFF) / 255.0f;
@@ -1158,31 +1178,11 @@ namespace RT64 {
         state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
     }
 
-    void RDP::pushDepth() {
-        if (extended.depthGroupNesting++ == 0) {
-            extended.drawExtendedFlags.depthGroup = 1;
-            extended.drawExtendedFlags.depthGroupId ^= 1;
-            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
-        }
-    }
-
-    void RDP::popDepth() {
-        if ((extended.depthGroupNesting > 0) && (--extended.depthGroupNesting == 0)) {
-            extended.drawExtendedFlags.depthGroup = 0;
-            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
-        }
-    }
-
-    void RDP::setDecalFront(bool front) {
-        extended.drawExtendedFlags.decalFront = front;
-        state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
-    }
-
     void RDP::clearExtended() {
         extended.scissorLeftOriginStack[0] = G_EX_ORIGIN_NONE;
         extended.scissorRightOriginStack[0] = G_EX_ORIGIN_NONE;
         extended.drawExtendedFlags = {};
-        extended.depthGroupNesting = 0;
+        extended.web = {};
         extended.global.rect = ExtendedAlignment();
         extended.global.scissor = ExtendedAlignment();
         extended.global.rectAspect = G_EX_ASPECT_AUTO;

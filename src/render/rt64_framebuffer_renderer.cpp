@@ -1568,7 +1568,59 @@ namespace RT64 {
         testZIndexBufferView = RenderIndexBufferView(testZIndexBuffer, uint32_t(outputBuffers.testZIndexBuffer.allocatedSize), RenderFormat::R32_UINT);
 
         RasterScene rasterScene;
+
+        // Depth groups (gEXPushDepth): as a scene is submitted, the depth buffer is copied aside before each group's first
+        // call and back after its last. The copies are instances of their own at the end of the vector, each with a render
+        // indices entry no draw reads so the two stay in step. A raytraced build can submit a scene between a call's render
+        // indices and its instance: that scene keeps no groups.
+        std::vector<uint32_t> depthGroupIndices;
+        auto addDepthGroups = [&](RasterScene &scene) {
+            auto groupOf = [&](uint32_t i) { return drawData.rdpParams[renderIndicesVector[i].instanceIndex].depthGroup; };
+            bool anyGroup = false;
+            for (uint32_t i : scene.instanceIndices) {
+                anyGroup = anyGroup || (groupOf(i) != 0);
+            }
+
+            if (!anyGroup || (renderIndicesVector.size() != instanceDrawCallVector.size())) {
+                return;
+            }
+
+            auto addDepthOp = [&](InstanceDrawCall::Type type) {
+                InstanceDrawCall depthOp;
+                depthOp.type = type;
+                depthGroupIndices.push_back(uint32_t(instanceDrawCallVector.size()));
+                instanceDrawCallVector.push_back(depthOp);
+                renderIndicesVector.push_back(interop::RenderIndices());
+            };
+
+            depthGroupIndices.clear();
+            int group = 0;
+            for (uint32_t i : scene.instanceIndices) {
+                const int callGroup = groupOf(i);
+                if (callGroup != group) {
+                    if (group != 0) {
+                        addDepthOp(InstanceDrawCall::Type::DepthRestore);
+                    }
+
+                    if (callGroup != 0) {
+                        addDepthOp(InstanceDrawCall::Type::DepthSave);
+                    }
+
+                    group = callGroup;
+                }
+
+                depthGroupIndices.push_back(i);
+            }
+
+            if (group != 0) {
+                addDepthOp(InstanceDrawCall::Type::DepthRestore);
+            }
+
+            scene.instanceIndices.swap(depthGroupIndices);
+        };
+
         auto checkRasterScene = [&](RasterScene &rasterScene) {
+            addDepthGroups(rasterScene);
             if (!rasterScene.instanceIndices.empty()) {
                 uint32_t sceneIndex = static_cast<uint32_t>(targetDrawCall.rasterScenes.size());
                 targetDrawCall.rasterScenes.push_back(rasterScene);
@@ -1635,18 +1687,6 @@ namespace RT64 {
         uint32_t vertexTestZFaceIndicesStart = 0;
         int32_t vertexTestZCallIndex = -1;
         RenderViewport viewportClip;
-
-        // Depth groups (gEXPushDepth): a copy of the depth buffer before a group's first call and back after its last.
-        // Each op takes an instance of its own, with a render indices entry no draw reads, so the two vectors stay in step.
-        uint32_t depthGroupKey = 0;
-        auto addDepthOp = [&](InstanceDrawCall::Type type) {
-            InstanceDrawCall depthOp;
-            depthOp.type = type;
-            renderIndicesVector.push_back(interop::RenderIndices());
-            rasterScene.instanceIndices.push_back(uint32_t(instanceDrawCallVector.size()));
-            instanceDrawCallVector.push_back(depthOp);
-        };
-
         for (uint32_t pr = 0; (pr < fbPair.projectionCount) && (globalCallIndex < p.maxGameCall); pr++) {
             const Projection &proj = fbPair.projections[pr];
             if (proj.scissorRect.isNull()) {
@@ -1705,19 +1745,6 @@ namespace RT64 {
 
             for (uint32_t d = 0; (d < proj.gameCallCount) && (globalCallIndex < p.maxGameCall); d++) {
                 const GameCall &call = proj.gameCalls[d];
-                const uint32_t callDepthGroupKey = call.callDesc.extendedFlags.depthGroup ? (1 + call.callDesc.extendedFlags.depthGroupId) : 0;
-                if (callDepthGroupKey != depthGroupKey) {
-                    if (depthGroupKey != 0) {
-                        addDepthOp(InstanceDrawCall::Type::DepthRestore);
-                    }
-
-                    if (callDepthGroupKey != 0) {
-                        addDepthOp(InstanceDrawCall::Type::DepthSave);
-                    }
-
-                    depthGroupKey = callDepthGroupKey;
-                }
-
                 renderIndices.instanceIndex = call.callDesc.callIndex;
                 renderIndices.faceIndicesStart = call.meshDesc.faceIndicesStart;
                 renderIndices.rdpTileIndex = call.callDesc.tileIndex;
@@ -2125,10 +2152,6 @@ namespace RT64 {
                 instanceDrawCallVector.push_back(instanceDrawCall);
                 globalCallIndex++;
             }
-        }
-
-        if (depthGroupKey != 0) {
-            addDepthOp(InstanceDrawCall::Type::DepthRestore);
         }
 
 #   if RT_ENABLED

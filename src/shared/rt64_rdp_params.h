@@ -23,9 +23,10 @@ namespace interop {
         float3 keyScale;
         float keyScalePad;
         int convertK[6];
-        // gEXSetDecalFront (DrawExtendedFlags::decalFront), here for the pixel shader: 1 or 0.
+        // The web's own (RDP::extended.web): gEXSetDecalFront for the pixel shader, 1 or 0, and the gEXPushDepth group
+        // the draw is in for the framebuffer renderer, 0 for none.
         int decalFront;
-        int convertKPad;
+        int depthGroup;
     };
 #ifdef HLSL_CPU
     static_assert(sizeof(RDPParams) == 144, "RDPParams must keep the layout WGSL gives it.");

@@ -88,6 +88,15 @@ namespace RT64 {
         } depthImage;
 
         struct {
+            // The web's own (n64hub/rt64-web): gEXPushDepth's nesting and the group its draws carry (0 outside one,
+            // 1 or 2 inside, flipping with each group so two in a row stay apart), and gEXSetDecalFront.
+            struct {
+                uint32_t depthGroupNesting;
+                uint32_t depthGroup;
+                bool depthGroupFlip;
+                bool decalFront;
+            } web;
+
             // For stateful methods.
             struct {
                 ExtendedAlignment rect;
@@ -98,7 +107,6 @@ namespace RT64 {
             uint16_t scissorLeftOriginStack[RDP_EXTENDED_STACK_SIZE];
             uint16_t scissorRightOriginStack[RDP_EXTENDED_STACK_SIZE];
             DrawExtendedFlags drawExtendedFlags;
-            uint32_t depthGroupNesting;
         } extended;
 
         struct {
@@ -183,6 +191,9 @@ namespace RT64 {
         void setFillColor(uint32_t color);
         void pushFillColor();
         void popFillColor();
+        void pushDepth();
+        void popDepth();
+        void setDecalFront(bool front);
         void setOtherMode(uint32_t high, uint32_t low);
         void setPrimDepth(uint16_t z, uint16_t dz);
         void setScissor(uint8_t mode, int32_t ulx, int32_t uly, int32_t lrx, int32_t lry);
@@ -200,9 +211,6 @@ namespace RT64 {
         void forceUpscale2D(bool force);
         void forceTrueBilerp(uint8_t mode);
         void forceScaleLOD(bool force);
-        void pushDepth();
-        void popDepth();
-        void setDecalFront(bool front);
         void clearExtended();
 
         // The expected size and order for the elements in each array are:
