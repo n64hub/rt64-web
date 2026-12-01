@@ -1316,11 +1316,26 @@ namespace RT64 {
             const bool spansX = true;
             const bool spansY = true;
 #       endif
-            if (!thinX && spansY && (abs(scissorRect.lrx - lrx) <= 4) && (ulx < scissorRect.lrx)) {
+#       if RT64_INTERPOLATE_RECT_SCROLLS
+            // Only a rect short of the scissor's edge is stretched onto it, and one that reaches up to a pixel past it
+            // is not pulled back: the scissor cuts it off at the same place, so the game's frame is the same, but as it
+            // scrolls its edge would stand on the scissor in one game frame and where the game put it in the next, and
+            // the frames between (RT64_INTERPOLATE_RECT_SCROLLS draws each edge between where it was and where it is)
+            // would move that edge a pixel less than the rect beside it moves its own. Mario Party 3's Parasol Plummet
+            // scrolls its wall up 5 rows a game frame in strips 6 rows high: the strip crossing the screen's bottom,
+            // drawn to a row past it and pulled back onto it, moved its bottom 4 rows while the strip under it moved
+            // its top 5, and a black line ran across the screen there in the frames between.
+            const bool pastX = (lrx > scissorRect.lrx);
+            const bool pastY = (lry > scissorRect.lry);
+#       else
+            const bool pastX = false;
+            const bool pastY = false;
+#       endif
+            if (!thinX && !pastX && spansY && (abs(scissorRect.lrx - lrx) <= 4) && (ulx < scissorRect.lrx)) {
                 lrx = scissorRect.lrx;
             }
 
-            if (!thinY && spansX && (abs(scissorRect.lry - lry) <= 4) && (uly < scissorRect.lry)) {
+            if (!thinY && !pastY && spansX && (abs(scissorRect.lry - lry) <= 4) && (uly < scissorRect.lry)) {
                 lry = scissorRect.lry;
             }
         }
