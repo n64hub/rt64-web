@@ -2608,6 +2608,25 @@ namespace RT64 {
             };
 
             matchCandidates.erase(std::remove_if(matchCandidates.begin(), matchCandidates.end(), pairsAcross), matchCandidates.end());
+#if RT64_PAIR_SCENES_BY_ID
+            // A scene pairs only with one whose first projection's matrix group has the same ID, one with no ID of its
+            // own (auto or ignored) only with another such. A game that loads a projection of its own for each object
+            // (each racer, its camera in its projection) makes a scene of each, and the closest camera of the frame
+            // before is often another object's: the frames between drew the object at that one's place, or nothing.
+            auto sceneMatrixId = [&](const GameScene &scene) {
+                const GameIndices::Projection &firstProj = scene.projections[0];
+                const Workload &workload = workloadQueue.workloads[firstProj.workloadIndex];
+                const Projection &proj = workload.fbPairs[firstProj.fbPairIndex].projections[firstProj.projectionIndex];
+                const uint32_t matrixId = workload.drawData.transformGroups[workload.drawData.viewProjTransformGroups[proj.transformsIndex]].matrixId;
+                return (matrixId == G_EX_ID_IGNORE) ? uint32_t(G_EX_ID_AUTO) : matrixId;
+            };
+
+            auto pairsOtherIds = [&](const MatchCandidate &candidate) {
+                return sceneMatrixId(curScenes[candidate.curIndex]) != sceneMatrixId(prevScenes[candidate.prevIndex]);
+            };
+
+            matchCandidates.erase(std::remove_if(matchCandidates.begin(), matchCandidates.end(), pairsOtherIds), matchCandidates.end());
+#endif
             for (MatchCandidate &candidate : matchCandidates) {
                 if (!std::isfinite(candidate.difference)) {
                     candidate.difference = FLT_MAX;
