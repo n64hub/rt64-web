@@ -778,6 +778,25 @@ namespace RT64 {
                 switchToGraphicsPipeline();
                 break;
             };
+            case InstanceDrawCall::Type::DepthSave:
+            case InstanceDrawCall::Type::DepthRestore: {
+                // A depth group (gEXPushDepth): copy the depth buffer aside before its first draw, and back after its last.
+                if ((fbStorage->colorTarget == nullptr) || (fbStorage->depthTarget == nullptr)) {
+                    break;
+                }
+
+                if (drawCall.type == InstanceDrawCall::Type::DepthSave) {
+                    fbStorage->depthTarget->saveDepth(worker);
+                }
+                else {
+                    fbStorage->depthTarget->restoreDepth(worker);
+                }
+
+                worker->commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(fbStorage->depthTarget->texture.get(), depthState ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::DEPTH_WRITE));
+                worker->commandList->setFramebuffer(depthState ? fbStorage->colorWriteDepthRead.get() : fbStorage->colorDepthWrite.get());
+                switchToGraphicsPipeline();
+                break;
+            };
             default:
                 // Do nothing.
                 break;
@@ -1616,6 +1635,18 @@ namespace RT64 {
         uint32_t vertexTestZFaceIndicesStart = 0;
         int32_t vertexTestZCallIndex = -1;
         RenderViewport viewportClip;
+
+        // Depth groups (gEXPushDepth): a copy of the depth buffer before a group's first call and back after its last.
+        // Each op takes an instance of its own, with a render indices entry no draw reads, so the two vectors stay in step.
+        uint32_t depthGroupKey = 0;
+        auto addDepthOp = [&](InstanceDrawCall::Type type) {
+            InstanceDrawCall depthOp;
+            depthOp.type = type;
+            renderIndicesVector.push_back(interop::RenderIndices());
+            rasterScene.instanceIndices.push_back(uint32_t(instanceDrawCallVector.size()));
+            instanceDrawCallVector.push_back(depthOp);
+        };
+
         for (uint32_t pr = 0; (pr < fbPair.projectionCount) && (globalCallIndex < p.maxGameCall); pr++) {
             const Projection &proj = fbPair.projections[pr];
             if (proj.scissorRect.isNull()) {
@@ -1674,6 +1705,19 @@ namespace RT64 {
 
             for (uint32_t d = 0; (d < proj.gameCallCount) && (globalCallIndex < p.maxGameCall); d++) {
                 const GameCall &call = proj.gameCalls[d];
+                const uint32_t callDepthGroupKey = call.callDesc.extendedFlags.depthGroup ? (1 + call.callDesc.extendedFlags.depthGroupId) : 0;
+                if (callDepthGroupKey != depthGroupKey) {
+                    if (depthGroupKey != 0) {
+                        addDepthOp(InstanceDrawCall::Type::DepthRestore);
+                    }
+
+                    if (callDepthGroupKey != 0) {
+                        addDepthOp(InstanceDrawCall::Type::DepthSave);
+                    }
+
+                    depthGroupKey = callDepthGroupKey;
+                }
+
                 renderIndices.instanceIndex = call.callDesc.callIndex;
                 renderIndices.faceIndicesStart = call.meshDesc.faceIndicesStart;
                 renderIndices.rdpTileIndex = call.callDesc.tileIndex;
@@ -2081,6 +2125,10 @@ namespace RT64 {
                 instanceDrawCallVector.push_back(instanceDrawCall);
                 globalCallIndex++;
             }
+        }
+
+        if (depthGroupKey != 0) {
+            addDepthOp(InstanceDrawCall::Type::DepthRestore);
         }
 
 #   if RT_ENABLED

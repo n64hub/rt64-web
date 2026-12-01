@@ -30,6 +30,7 @@ namespace RT64 {
         std::unique_ptr<RenderTexture> downsampledTexture;
         uint32_t downsampledTextureMultiplier = 0;
         std::unique_ptr<RenderTexture> dummyTexture;
+        std::unique_ptr<RenderTexture> savedDepthTexture;
         std::unique_ptr<RenderFramebuffer> textureFramebuffer;
         std::unique_ptr<RenderFramebuffer> resolveFramebuffer;
         RenderMultisampling multisampling;
@@ -66,6 +67,8 @@ namespace RT64 {
         void copyFromChanges(RenderWorker *worker, const FramebufferChange &fbChange, uint32_t fbWidth, uint32_t fbHeight, uint32_t rowStart, const ShaderLibrary *shaderLibrary);
         void clearColorTarget(RenderWorker *worker);
         void clearDepthTarget(RenderWorker *worker);
+        void saveDepth(RenderWorker *worker);
+        void restoreDepth(RenderWorker *worker);
         void downsampleTarget(RenderWorker *worker, const ShaderLibrary *shaderLibrary);
         void resolveTarget(RenderWorker *worker, const ShaderLibrary *shaderLibrary);
         void recordRasterResolve(RenderWorker *worker, const TextureCopyDescriptorSet *srcDescriptorSet, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const ShaderLibrary *shaderLibrary);

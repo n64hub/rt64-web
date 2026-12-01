@@ -44,6 +44,7 @@ namespace RT64 {
         resolvedTexture.reset();
         downsampledTexture.reset();
         dummyTexture.reset();
+        savedDepthTexture.reset();
         textureFramebuffer.reset();
         resolveFramebuffer.reset();
         targetCopyDescSet.reset();
@@ -355,6 +356,42 @@ namespace RT64 {
         worker->commandList->clearColor();
 
         markForResolve();
+    }
+
+    // A depth group's copies (gEXPushDepth): the caller sets the depth texture back to the layout it draws with.
+    void RenderTarget::saveDepth(RenderWorker *worker) {
+        assert(worker != nullptr);
+        assert(texture != nullptr);
+
+        if (savedDepthTexture == nullptr) {
+            savedDepthTexture = worker->device->createTexture(RenderTextureDesc::DepthTarget(width, height, format, multisampling));
+            savedDepthTexture->setName("Render Target Saved Depth #" + std::to_string(addressForName));
+        }
+
+        RenderTextureBarrier copyBarriers[] = {
+            RenderTextureBarrier(texture.get(), RenderTextureLayout::COPY_SOURCE),
+            RenderTextureBarrier(savedDepthTexture.get(), RenderTextureLayout::COPY_DEST)
+        };
+
+        worker->commandList->barriers(RenderBarrierStage::COPY, copyBarriers, uint32_t(std::size(copyBarriers)));
+        worker->commandList->copyTexture(savedDepthTexture.get(), texture.get());
+    }
+
+    void RenderTarget::restoreDepth(RenderWorker *worker) {
+        assert(worker != nullptr);
+        assert(texture != nullptr);
+
+        if (savedDepthTexture == nullptr) {
+            return;
+        }
+
+        RenderTextureBarrier copyBarriers[] = {
+            RenderTextureBarrier(savedDepthTexture.get(), RenderTextureLayout::COPY_SOURCE),
+            RenderTextureBarrier(texture.get(), RenderTextureLayout::COPY_DEST)
+        };
+
+        worker->commandList->barriers(RenderBarrierStage::COPY, copyBarriers, uint32_t(std::size(copyBarriers)));
+        worker->commandList->copyTexture(texture.get(), savedDepthTexture.get());
     }
 
     void RenderTarget::clearDepthTarget(RenderWorker *worker) {

@@ -22,7 +22,9 @@ namespace RT64 {
             RawTriangles,
             RegularRect,
             FillRect,
-            VertexTestZ
+            VertexTestZ,
+            DepthSave,
+            DepthRestore
         };
 
         Type type;

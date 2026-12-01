@@ -1158,10 +1158,31 @@ namespace RT64 {
         state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
     }
 
+    void RDP::pushDepth() {
+        if (extended.depthGroupNesting++ == 0) {
+            extended.drawExtendedFlags.depthGroup = 1;
+            extended.drawExtendedFlags.depthGroupId ^= 1;
+            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+        }
+    }
+
+    void RDP::popDepth() {
+        if ((extended.depthGroupNesting > 0) && (--extended.depthGroupNesting == 0)) {
+            extended.drawExtendedFlags.depthGroup = 0;
+            state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+        }
+    }
+
+    void RDP::setDecalFront(bool front) {
+        extended.drawExtendedFlags.decalFront = front;
+        state->updateDrawStatusAttribute(DrawAttribute::ExtendedFlags);
+    }
+
     void RDP::clearExtended() {
         extended.scissorLeftOriginStack[0] = G_EX_ORIGIN_NONE;
         extended.scissorRightOriginStack[0] = G_EX_ORIGIN_NONE;
         extended.drawExtendedFlags = {};
+        extended.depthGroupNesting = 0;
         extended.global.rect = ExtendedAlignment();
         extended.global.scissor = ExtendedAlignment();
         extended.global.rectAspect = G_EX_ASPECT_AUTO;

@@ -174,6 +174,19 @@ namespace RT64 {
             const uint8_t force = (*dl)->p1(0, 1);
             state->rdp->forceScaleLOD(force);
         }
+
+        void pushDepthV1(State *state, DisplayList **dl) {
+            state->rdp->pushDepth();
+        }
+
+        void popDepthV1(State *state, DisplayList **dl) {
+            state->rdp->popDepth();
+        }
+
+        void setDecalFrontV1(State *state, DisplayList **dl) {
+            const uint8_t front = (*dl)->p1(0, 1);
+            state->rdp->setDecalFront(front);
+        }
         
         void forceBranchV1(State *state, DisplayList **dl) {
             const uint8_t force = (*dl)->p1(0, 1);
@@ -439,6 +452,9 @@ namespace RT64 {
             Map[G_EX_SETVERTEXSEGMENT_V1] = &setVertexSegmentV1;
             Map[G_EX_SETTEXCOORDWRAPPOINT_V1] = &setTexcoordWrapPointV1;
             Map[G_EX_SETRECTASPECT_V1] = &setRectAspectV1;
+            Map[G_EX_PUSHDEPTH_V1] = &pushDepthV1;
+            Map[G_EX_POPDEPTH_V1] = &popDepthV1;
+            Map[G_EX_SETDECALFRONT_V1] = &setDecalFrontV1;
             MapInitialized = true;
         }
     }

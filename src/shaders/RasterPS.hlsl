@@ -188,6 +188,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         }
 
         const float pixelDepth = select(depthClampNear, max(vertexPosition.z, 0.0f), vertexPosition.z);
+        const bool decalFront = (instanceRDPParams[instanceIndex].decalFront != 0);
 #if RDP_DECAL_TOLERANCE
         if (!zSourcePrim) {
             dz = rdpDecalTolerance(dz, pixelDepth);
@@ -195,7 +196,9 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
 #endif
 #if defined(DECAL_DEPTH_BOUNDS)
         // The depth tests do the check (decalDepthBound()).
-        decalDepth = decalDepthBound(pixelDepth, dz, gConstants.padding0 != 0);
+        // gEXSetDecalFront: the surface may be nearer than the pixel by the depth's precision alone (the bands' tolerance).
+        const bool highBound = (gConstants.padding0 != 0);
+        decalDepth = decalDepthBound(pixelDepth, (decalFront && !highBound) ? 0.0f : dz, highBound);
 #else
         // Sample the depth buffer for this pixel to compare for the decal check.
         int2 pixelPos = floor(vertexPosition.xy);
@@ -204,7 +207,8 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
 
         // Perform the decal depth tolerance check.
         const float DepthTolerance = max(CoplanarDepthTolerance(surfaceDepth), dz);
-        if (abs(pixelDepth - surfaceDepth) > DepthTolerance) {
+        const float BehindTolerance = decalFront ? CoplanarDepthTolerance(surfaceDepth) : DepthTolerance;
+        if ((surfaceDepth - pixelDepth > DepthTolerance) || (pixelDepth - surfaceDepth > BehindTolerance)) {
             return false;
         }
 #endif

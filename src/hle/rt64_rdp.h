@@ -98,6 +98,7 @@ namespace RT64 {
             uint16_t scissorLeftOriginStack[RDP_EXTENDED_STACK_SIZE];
             uint16_t scissorRightOriginStack[RDP_EXTENDED_STACK_SIZE];
             DrawExtendedFlags drawExtendedFlags;
+            uint32_t depthGroupNesting;
         } extended;
 
         struct {
@@ -199,6 +200,9 @@ namespace RT64 {
         void forceUpscale2D(bool force);
         void forceTrueBilerp(uint8_t mode);
         void forceScaleLOD(bool force);
+        void pushDepth();
+        void popDepth();
+        void setDecalFront(bool front);
         void clearExtended();
 
         // The expected size and order for the elements in each array are:

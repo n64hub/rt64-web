@@ -65,6 +65,15 @@ namespace RT64 {
         uint32_t forceUpscale2D : 1;
         uint32_t forceTrueBilerp : 2;
         uint32_t forceScaleLOD : 1;
+
+        // Drawn between gEXPushDepth and gEXPopDepth: the depth buffer is copied before the group's first draw and copied
+        // back after its last, so what the group writes to depth is seen only by the group. The id flips with each
+        // group, so two groups in a row stay apart.
+        uint32_t depthGroup : 1;
+        uint32_t depthGroupId : 1;
+
+        // gEXSetDecalFront: a decal behind the surface under it passes within the depth's precision alone.
+        uint32_t decalFront : 1;
     };
 
     struct DrawCall {

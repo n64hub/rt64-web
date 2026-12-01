@@ -23,7 +23,9 @@ namespace interop {
         float3 keyScale;
         float keyScalePad;
         int convertK[6];
-        int convertKPad[2];
+        // gEXSetDecalFront (DrawExtendedFlags::decalFront), here for the pixel shader: 1 or 0.
+        int decalFront;
+        int convertKPad;
     };
 #ifdef HLSL_CPU
     static_assert(sizeof(RDPParams) == 144, "RDPParams must keep the layout WGSL gives it.");
