@@ -2830,11 +2830,23 @@ namespace RT64 {
                 }
                 else {
                     viewProjMap.mapped = (curProjGroup.matrixId == G_EX_ID_AUTO);
-#               if RT64_SKIP_CAMERA_CUTS
-                    // A camera the game gives no matrix group of its own that cut to another shot pairs with nothing,
-                    // and neither does anything its scene draws: the frames between draw the new frame as it is, where
-                    // a cut drawn halfway put the world between two places (isCameraCut()).
-                    if (viewProjMap.mapped && (curProj.type == Projection::Type::Perspective) && (prevProj.type == Projection::Type::Perspective)) {
+                }
+
+#if RT64_SKIP_CAMERA_CUTS
+                // A camera that cut to another shot pairs with nothing, and neither does anything its scene draws: the
+                // frames between draw the new frame as it is, where a cut drawn halfway put the world between two places
+                // (isCameraCut()). A camera the game gives a matrix group with an ID of its own is judged only where
+                // scenes pair by their groups' IDs (RT64_PAIR_SCENES_BY_ID), so with its own camera of the frame before,
+                // never another object's. Excitebike 64 draws each rider under a projection of its own, in a group of its
+                // own, and its cuts in a race are judged through the riders' cameras: left unjudged, a race's cuts from
+                // one shot to another had no verdict and were drawn partway in the frames between.
+#   if RT64_PAIR_SCENES_BY_ID
+                const bool cutJudged = viewProjMap.mapped;
+#   else
+                const bool cutJudged = viewProjMap.mapped && (curProjGroup.matrixId == G_EX_ID_AUTO);
+#   endif
+                {
+                    if (cutJudged && (curProj.type == Projection::Type::Perspective) && (prevProj.type == Projection::Type::Perspective)) {
                         float prevEyeStep = -1.0f;
                         if (firstPrevWorkloadMap != nullptr) {
                             prevEyeStep = firstPrevWorkloadMap->viewProjections[prevProj.transformsIndex].eyeStep;
@@ -2867,8 +2879,8 @@ namespace RT64 {
                             }
                         }
                     }
-#               endif
                 }
+#endif
 
                 if (viewProjMap.mapped) {
                     if (firstPrevWorkloadMap != nullptr) {
