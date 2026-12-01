@@ -154,6 +154,13 @@ namespace RT64 {
     }
 
     bool State::checkDrawState() {
+#   if RT64_INTERPOLATE_RECT_SCROLLS
+        if (ownTilesNext) {
+            drawStatus.setChanged(DrawAttribute::Texture);
+            ownTilesNext = false;
+        }
+#   endif
+
         if (!drawStatus.isChanged()) {
             return false;
         }

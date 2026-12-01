@@ -132,6 +132,11 @@ namespace RT64 {
         // by the time the RDP is done, so the game may be told so before the last batch is recorded
         // (Application::Core::rdpDone) without the interpreter reading what it writes next.
         bool listEndsAfterFullSync = false;
+#   if RT64_INTERPOLATE_RECT_SCROLLS
+        // Set by a texrect at the scissor's edge (RDP::drawRect()) so the next call takes tile entries of its own too
+        // (checkDrawState()), not the ones that rect took.
+        bool ownTilesNext = false;
+#   endif
         GameConfiguration gameConfig;
         uint32_t displayListAddress;
         uint64_t displayListCounter;

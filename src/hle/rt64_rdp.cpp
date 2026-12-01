@@ -1363,7 +1363,29 @@ namespace RT64 {
             }
         }
         
+#   if RT64_INTERPOLATE_RECT_SCROLLS
+        // A texrect at the scissor's edge, or at the color image's left under a scissor reaching past it, takes tile
+        // entries of its own, and so does the call after it. RT64 gives a call new ones only when the texture's state
+        // changed since the last (State::loadDrawState()), so rects drawn one after another from one texture share them,
+        // and a slide the interpolation writes to an entry moves the texels of every rect drawn from it: it is written
+        // only where every paired rect drawn from it asks the same (GameFrame). A rect the game cuts at the screen's
+        // edge as its picture moves on past it asks for a slide of its own, so sharing an entry it got none, and the
+        // frames between drew its texels as this frame has them across where the rect is between. Mario Party 3's Vine
+        // With Me draws its canopy as one 124 texel wide texture repeated across the screen, the leftmost piece cut at
+        // the screen's left, and in the frames between that piece showed a strip of the canopy out of step with the
+        // rest, with the clear behind it where the texture's clamp ran out.
+        const int32_t edgeLeft = std::max(scissorRect.ulx, int32_t(0));
+        const bool atEdge = !scissorRect.isNull() && ((unfixedRect.ulx <= (edgeLeft + 4)) || (unfixedRect.uly <= (scissorRect.uly + 4)) ||
+            (unfixedRect.lrx >= (scissorRect.lrx - 4)) || (unfixedRect.lry >= (scissorRect.lry - 4)));
+        if (atEdge) {
+            state->updateDrawStatusAttribute(DrawAttribute::Texture);
+        }
+#   endif
+
         bool flushedState = state->checkDrawState();
+#   if RT64_INTERPOLATE_RECT_SCROLLS
+        state->ownTilesNext = atEdge;
+#   endif
 
         // We only change these once the draw state has been checked.
         DrawCall &drawCall = state->drawCall;
