@@ -75,6 +75,9 @@ namespace RT64 {
         {
             const std::scoped_lock lock(cursorMutex);
             writerThread = std::this_thread::get_id();
+            if (frameLog) {
+                fprintf(stderr, "QW t=%lld wl=%llu\n", logTime(), (unsigned long long)(workloads[writeCursor].workloadId));
+            }
         }
 #   endif
 
@@ -90,11 +93,6 @@ namespace RT64 {
         // Modify the cursor and notify anything waiting on the queue.
         {
             const std::scoped_lock lock(cursorMutex);
-#       if RT64_GAME_FRAME_WORKLOADS
-            if (frameLog) {
-                fprintf(stderr, "QW t=%lld wl=%llu\n", logTime(), (unsigned long long)(workloads[writeCursor].workloadId));
-            }
-#       endif
             writeCursor = nextWriteCursor;
         }
 
