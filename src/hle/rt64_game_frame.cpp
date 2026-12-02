@@ -907,12 +907,25 @@ namespace RT64 {
             return (a.gameRect.ulx == b.gameRect.ulx) && (a.gameRect.uly == b.gameRect.uly) && sameTextures(a, b);
         };
 
+        // Moved by less than half the scissor each way: a rect that crossed half the picture in a game frame is one
+        // gone at one edge and a look-alike come in at the other, not one rect moved. Mario Party 3's Parasol Plummet
+        // draws its wall as strips the width of the screen and 6 rows high, the wall's texture repeating down it, and
+        // as the wall scrolls a strip leaves over the top in the game frame one of the same texels comes in at the
+        // bottom: their longer side the screen's width, the one at the bottom paired with the one gone 234 rows above,
+        // and the frame between drew it halfway up the screen, leaving the picture's bottom rows uncovered, a black
+        // line for a frame.
+        auto withinHalfScissor = [](const DrawCall &a, const DrawCall &b) {
+            const int32_t halfX = (a.scissorRect.lrx - a.scissorRect.ulx) / 2;
+            const int32_t halfY = (a.scissorRect.lry - a.scissorRect.uly) / 2;
+            return (abs(b.gameRect.ulx - a.gameRect.ulx) < halfX) && (abs(b.gameRect.uly - a.gameRect.uly) < halfY);
+        };
+
         // Moved by less than the rect's longer side each way, in quarter pixels, or, for one with no texture, less than
         // 16 pixels: a dot of colour has no glyph of a font to be taken for, and Mario Golf's far ball, two pixels by
-        // one, falls 3 to 6 pixels a game frame at the end of a drive.
-        auto movedLess = [untextured](const DrawCall &a, const DrawCall &b) {
+        // one, falls 3 to 6 pixels a game frame at the end of a drive. And less than half the scissor (withinHalfScissor).
+        auto movedLess = [untextured, withinHalfScissor](const DrawCall &a, const DrawCall &b) {
             const int32_t side = std::max(untextured ? (16 * 4) : 0, std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly));
-            return (abs(b.gameRect.ulx - a.gameRect.ulx) < side) && (abs(b.gameRect.uly - a.gameRect.uly) < side);
+            return (abs(b.gameRect.ulx - a.gameRect.ulx) < side) && (abs(b.gameRect.uly - a.gameRect.uly) < side) && withinHalfScissor(a, b);
         };
 
         // Farther than that, less than four times its longer side each way, a rect pairs with one of the frame before
@@ -929,7 +942,7 @@ namespace RT64 {
             const DrawCall &a = *ra.call;
             const DrawCall &b = *prevRects[j].call;
             const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly) * 4;
-            if (untextured || (abs(b.gameRect.ulx - a.gameRect.ulx) >= side) || (abs(b.gameRect.uly - a.gameRect.uly) >= side) || !sameTextures(a, b)) {
+            if (untextured || (abs(b.gameRect.ulx - a.gameRect.ulx) >= side) || (abs(b.gameRect.uly - a.gameRect.uly) >= side) || !withinHalfScissor(a, b) || !sameTextures(a, b)) {
                 return false;
             }
             for (size_t k = 0; k < prevRects.size(); k++) {
@@ -1172,7 +1185,7 @@ namespace RT64 {
             const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly) * 4;
             dx = a.gameRect.ulx - b.gameRect.ulx;
             dy = a.gameRect.uly - b.gameRect.uly;
-            return (abs(dx) < side) && (abs(dy) < side);
+            return (abs(dx) < side) && (abs(dy) < side) && withinHalfScissor(a, b);
         };
 
         auto movedWithRun = [&](size_t r) {
