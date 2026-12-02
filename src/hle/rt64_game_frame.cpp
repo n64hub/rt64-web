@@ -3804,7 +3804,26 @@ namespace RT64 {
                 return (mispaired < 3) || ((mispaired * 20) < sampled);
             };
 
-            if ((maxMove > 0.0f) && (maxMove <= extent) && pairedInOrder()) {
+            // Nor when their texture coordinates changed other than all by the same amount (a scroll): that is
+            // another picture's quad, not the same one moving. Paper Mario keeps a quad for each size of sprite
+            // raster, its texture coordinates spanning the raster, and draws a sprite's frame on the one of its size;
+            // moved from the last frame's quad, the frames between drew the new frame's picture on a quad sized
+            // between the two, the sprite stretched and squashed on every other frame drawn as it walked.
+            auto texcoordsReshaped = [&]() {
+                const float *curTcRef = &curWorkload.drawData.tcFloats[curVertexIndex * 2];
+                const float *prevTcRef = &prevWorkload.drawData.tcFloats[prevVertexIndex * 2];
+                const float du = curTcRef[0] - prevTcRef[0];
+                const float dv = curTcRef[1] - prevTcRef[1];
+                for (uint32_t i = 1; i < curVertexCount; i++) {
+                    if ((fabsf((curTcRef[i * 2 + 0] - prevTcRef[i * 2 + 0]) - du) > 1e-3f) || (fabsf((curTcRef[i * 2 + 1] - prevTcRef[i * 2 + 1]) - dv) > 1e-3f)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+            if ((maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder()) {
                 float *curVelFloatsRef = &curVelFloats[curVertexIndex * 3];
                 for (uint32_t i = 0; i < (curVertexCount * 3); i++) {
                     curVelFloatsRef[i] = curPosFloatsRef[i] - prevPosFloatsRef[i];
