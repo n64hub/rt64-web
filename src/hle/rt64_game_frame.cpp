@@ -1004,9 +1004,14 @@ namespace RT64 {
 
         // A rect the game cuts at an edge it holds (a strip of a panorama that crosses the top of the picture, held at
         // the scissor as the panorama moves on under it): that edge held (heldEdge) and the other moved less than the
-        // rect's longer side, and its texels moved with that edge, the texcoord at the held edge stepping by what it
-        // moved (where the texture's texel 0 falls, in pixels, moved by as much as the edge, within a quarter pixel).
-        // Its texture slides by that step, however large a part of the few texels the rect spans it is.
+        // rect's longer side, either way and in either frame, as a rect moved whole pairs (movedLess), and less than half
+        // the scissor (withinHalfScissor), and its texels moved with that edge, the texcoord at the held edge stepping by
+        // what it moved (where the texture's texel 0 falls, in pixels, moved by as much as the edge, within a quarter
+        // pixel). Its texture slides by that step, however large a part of the few texels the rect spans it is. Mario
+        // Party 3's Parasol Plummet scrolls its wall's strips, the screen's width and 5 rows high, up 5 rows a game frame
+        // at its fastest: with the bound the strip's side the way it was cut, the one crossing the top, its lower edge
+        // moved its 5 rows, went unpaired and was drawn where the game put it, while the strip under it was drawn
+        // between, leaving a row of black across the top of the picture for a frame.
         auto cutAt = [&](const RectCall &a, const RectCall &b, bool vertical) {
             const DrawCall &ca = *a.call;
             const DrawCall &cb = *b.call;
@@ -1016,7 +1021,9 @@ namespace RT64 {
             const int32_t bLr = vertical ? cb.gameRect.lry : cb.gameRect.lrx;
             const int held = heldEdge(ca, cb, vertical);
             const int32_t edgeMove = (held == 1) ? (bLr - aLr) : (bUl - aUl);
-            if ((held == 0) || (abs(edgeMove) >= std::max(aLr - aUl, bLr - bUl))) {
+            const int32_t longer = std::max({ ca.gameRect.lrx - ca.gameRect.ulx, ca.gameRect.lry - ca.gameRect.uly, cb.gameRect.lrx - cb.gameRect.ulx, cb.gameRect.lry - cb.gameRect.uly });
+            const int32_t halfScissor = (vertical ? (ca.scissorRect.lry - ca.scissorRect.uly) : (ca.scissorRect.lrx - ca.scissorRect.ulx)) / 2;
+            if ((held == 0) || (abs(edgeMove) >= longer) || (abs(edgeMove) >= halfScissor)) {
                 return false;
             }
 
