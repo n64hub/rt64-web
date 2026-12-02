@@ -63,6 +63,9 @@ namespace RT64 {
         lastFrameCut = false;
         lastFrameEndedNext = false;
         heldWorkloadId = 0;
+        emptyEndedFrames = 0;
+        lastShownDrawn = 0;
+        emptyAfterShown = false;
 #   endif
     }
 
@@ -87,6 +90,11 @@ namespace RT64 {
         // Modify the cursor and notify anything waiting on the queue.
         {
             const std::scoped_lock lock(cursorMutex);
+#       if RT64_GAME_FRAME_WORKLOADS
+            if (frameLog) {
+                fprintf(stderr, "QW t=%lld wl=%llu\n", logTime(), (unsigned long long)(workloads[writeCursor].workloadId));
+            }
+#       endif
             writeCursor = nextWriteCursor;
         }
 
@@ -166,6 +174,7 @@ namespace RT64 {
         bool writerWaited = false;
         bool offscreen = false;
         uint32_t drawnCount = 0;
+        const bool drawnEndsAtEmpty = lastFrameEndedNext && (lastFrameDrawnCount > 0) && (emptyEndedFrames >= EmptyEndedFrames);
         for (int c = startCursor; c != writeCursor; c = (c + 1) % queueSize) {
             const Workload &workload = workloads[c];
             if (workload.paused) {
@@ -181,6 +190,10 @@ namespace RT64 {
             count++;
             if (workload.fbPairCount > 0) {
                 drawnCount++;
+            }
+            else if (drawnEndsAtEmpty && drawsShown && (shownFbAddress != lastFrameShownFbAddress)) {
+                end = GameFrameEnd::Drawn;
+                return count;
             }
 
             offscreen = offscreen || workload.offscreenOnly;
@@ -208,7 +221,15 @@ namespace RT64 {
                 // VI shows two frames behind the one the game draws, ended every frame there, and its view showed a
                 // turn on the stick 100-170 ms after the game had turned it. A frame with more workloads than the one
                 // before is cut there and its rest drawn as the frame after it, as at a wait (lastFrameCut).
-                if (lastFrameEndedNext && workload.drawsShown && (lastFrameDrawnCount > 0) &&
+                //
+                // A game that ends each frame with a workload that draws nothing, right after its last that draws the
+                // framebuffer the VI shows (emptyEndedFrames), has its frames end there instead (above), however many
+                // workloads they draw in: Mario Party 3's Parasol Plummet draws each frame in two RSP tasks, or three,
+                // and an empty one, the count changing every second or so as the players fall. By the count, a frame of
+                // three after frames of two was cut after its second, its third drawn as a game frame of its own, and a
+                // frame of two after frames of three was held for a third until the next frame began. Each was a frame
+                // shown twice or one skipped, and the wall the players fall past stopped or stepped twice as far.
+                if (!drawnEndsAtEmpty && lastFrameEndedNext && workload.drawsShown && (lastFrameDrawnCount > 0) &&
                     (shownFbAddress != lastFrameShownFbAddress) && (drawnCount >= lastFrameDrawnCount))
                 {
                     end = GameFrameEnd::Drawn;
@@ -1278,6 +1299,26 @@ namespace RT64 {
                         const Workload &frameWorkload = workloads[(threadCursor + i) % workloads.size()];
                         drawnCount += (frameWorkload.fbPairCount > 0) ? 1 : 0;
                         shownFbAddress = frameWorkload.drawsShown ? frameWorkload.shownFbAddress : shownFbAddress;
+
+                        // Whether the game ends its frames with a workload that draws nothing (emptyEndedFrames): one that
+                        // draws nothing right after one that draws the framebuffer the VI shows counts a frame so ended, and
+                        // one that draws that framebuffer again after it, or another with none between, starts the count
+                        // over.
+                        if (frameWorkload.fbPairCount == 0) {
+                            if ((lastShownDrawn != 0) && !emptyAfterShown) {
+                                emptyAfterShown = true;
+                                emptyEndedFrames = std::min(emptyEndedFrames + 1, EmptyEndedFrames);
+                            }
+                        }
+                        else if (frameWorkload.drawsShown) {
+                            const bool sameShown = (frameWorkload.shownFbAddress == lastShownDrawn);
+                            if ((lastShownDrawn != 0) && (emptyAfterShown == sameShown)) {
+                                emptyEndedFrames = 0;
+                            }
+
+                            lastShownDrawn = frameWorkload.shownFbAddress;
+                            emptyAfterShown = false;
+                        }
                     }
 
                     const bool frameRest = lastFrameCut && (shownFbAddress != 0) && (shownFbAddress == lastFrameShownFbAddress) &&

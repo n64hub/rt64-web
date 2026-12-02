@@ -55,6 +55,11 @@ namespace RT64 {
     // game's threads get to it, and on a busy host Mario Party's came up to 260 ms after a present began to wait.
     constexpr std::chrono::milliseconds HeldFrameLimit(300);
 
+    // How many game frames in a row a game must have ended with a workload that draws nothing, right after its last that
+    // draws the framebuffer the VI shows, before such a workload ends its frames that end once drawn
+    // (WorkloadQueue::endedGameFrame(), emptyEndedFrames).
+    constexpr uint32_t EmptyEndedFrames = 8;
+
     // Why a game frame ended (WorkloadQueue::endedGameFrame()), as RT64_FRAME_LOG prints it.
     enum class GameFrameEnd {
         Present,
@@ -153,6 +158,15 @@ namespace RT64 {
         // once it has drawn the framebuffer it shows in as many workloads as the frame before (endedGameFrame()).
         bool lastFrameEndedNext = false;
         mutable uint64_t heldWorkloadId = 0;
+
+        // How many game frames in a row, up to EmptyEndedFrames, the game has ended with a workload that draws nothing
+        // right after its last that draws the framebuffer the VI shows, before the next frame draws another
+        // (WorkloadQueue::renderThreadLoop): such a game's frames that end once drawn end there (endedGameFrame()).
+        // The framebuffer the VI shows that the last workload that draws it drew, and whether one that draws nothing
+        // came after it.
+        uint32_t emptyEndedFrames = 0;
+        uint32_t lastShownDrawn = 0;
+        bool emptyAfterShown = false;
         mutable std::chrono::steady_clock::time_point heldSince;
 
         // Whether the game is in PresentQueue::advanceToNextPresent() (State::updateScreen()), where it waits while the
