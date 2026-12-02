@@ -3753,10 +3753,16 @@ namespace RT64 {
         // a buffer the game filled with something else. Nor when the vertices paired in order aren't each other: a
         // buffer refilled with as many other vertices of the same model (a golf course's terrain, its chunks in another
         // order as a flyover pans) passes that test, and the frames between would draw each vertex on its way to
-        // another's place, the model torn into loose triangles. So a sample of up to 64 of them is each checked against
-        // every vertex of the frame before, and one that has another of those at less than a quarter of the distance to
-        // its pair is paired with something else; 3 or more such, and one in 20 of the sample, leave the vertices to
-        // move on the game's own frames. A mesh that moves or bends keeps each vertex nearest to its own last place.
+        // another's place, the model torn into loose triangles. So a sample of up to 64 of the vertices that moved is
+        // each checked against every vertex of the frame before, and one that has another of those at less than a
+        // quarter of the distance to its pair is paired with something else; 3 or more such, and one in 20 of the
+        // sample, leave the vertices to move on the game's own frames. A mesh that moves or bends keeps each vertex
+        // nearest to its own last place. Only those that moved are sampled: a model that holds still and draws its
+        // parts in another order (a Paper Mario house's walls, sorted by depth, two of them swapped from one frame to
+        // the next) moves only the vertices of the parts that swapped, which a sample of all of them mostly missed, and
+        // the frames between drew each of those walls halfway to the other's place, a wall gone and a beam across the
+        // room. A part that moves on a model that holds still (a door) may now find its new place near another
+        // vertex's last one, and then moves only on the game's own frames: never torn, at worst at the game's rate.
         // In a block of its own after the extended GBI's interpolation and the texture coordinates', whose lines a game
         // fork may change in its own patches.
         const bool autoVertices = (curGroup.matrixId == G_EX_ID_AUTO) && (curGroup.vertexInterpolation == G_EX_COMPONENT_SKIP);
@@ -3769,13 +3775,18 @@ namespace RT64 {
             float minPos[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
             float maxPos[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
             float maxMove = 0.0f;
+            uint32_t movedCount = 0;
             for (uint32_t i = 0; i < curVertexCount; i++) {
+                bool moved = false;
                 for (uint32_t j = 0; j < 3; j++) {
                     const float pos = curPosFloatsRef[i * 3 + j];
                     minPos[j] = std::min(minPos[j], pos);
                     maxPos[j] = std::max(maxPos[j], pos);
                     maxMove = std::max(maxMove, fabsf(pos - prevPosFloatsRef[i * 3 + j]));
+                    moved = moved || (pos != prevPosFloatsRef[i * 3 + j]);
                 }
+
+                movedCount += moved ? 1 : 0;
             }
 
             const float extent = std::max(std::max(maxPos[0] - minPos[0], maxPos[1] - minPos[1]), maxPos[2] - minPos[2]);
@@ -3785,12 +3796,22 @@ namespace RT64 {
             };
 
             auto pairedInOrder = [&]() {
-                const uint32_t sampleStep = std::max(curVertexCount / 64, 1U);
+                const uint32_t sampleStep = std::max(movedCount / 64, 1U);
+                uint32_t movedIndex = 0;
                 uint32_t sampled = 0;
                 uint32_t mispaired = 0;
-                for (uint32_t i = 0; i < curVertexCount; i += sampleStep) {
+                for (uint32_t i = 0; i < curVertexCount; i++) {
                     const float *curPos = &curPosFloatsRef[i * 3];
-                    const float limit = distanceSquared(curPos, &prevPosFloatsRef[i * 3]) / 16.0f;
+                    const float *prevPos = &prevPosFloatsRef[i * 3];
+                    if ((curPos[0] == prevPos[0]) && (curPos[1] == prevPos[1]) && (curPos[2] == prevPos[2])) {
+                        continue;
+                    }
+
+                    if ((movedIndex++ % sampleStep) != 0) {
+                        continue;
+                    }
+
+                    const float limit = distanceSquared(curPos, prevPos) / 16.0f;
                     for (uint32_t j = 0; j < prevVertexCount; j++) {
                         if (distanceSquared(curPos, &prevPosFloatsRef[j * 3]) < limit) {
                             mispaired++;
