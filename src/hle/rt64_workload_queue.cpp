@@ -75,9 +75,6 @@ namespace RT64 {
         {
             const std::scoped_lock lock(cursorMutex);
             writerThread = std::this_thread::get_id();
-            if (frameLog) {
-                fprintf(stderr, "QW t=%lld wl=%llu\n", logTime(), (unsigned long long)(workloads[writeCursor].workloadId));
-            }
         }
 #   endif
 
