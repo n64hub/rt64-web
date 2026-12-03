@@ -31,16 +31,27 @@
 // pair, since a pair needs them again only where a call differs from the one kept, and then rebuilds them from its
 // kept calls. Kept with each pair, they held up to 32 copies of a large scene's (about 4 MB each where a racing game
 // draws a whole track), enough to run a page's heap out. The corners are in flat maps (CoplanarCornerMap), which
-// allocate nothing once grown. The code is here, not in rt64_framebuffer_renderer.cpp, so that the lines it adds there
-// are few, and stay off the ones a game's own change to that file is likely to touch.
+// allocate nothing once grown.
+//
+// A triangle wholly off the screen (every corner behind the camera, or past one side of its call's scissor by more than
+// a quarter of it) is left out of all of it: nothing it lies over or under shows, so every layer on the screen is still
+// found, and in the same order. What changes is how far: a call is no longer drawn nearer for an off-screen triangle of
+// its own lying over an earlier one, nor for one under it, and its layers are as far apart as its triangles on the
+// screen are steep. A racing game draws a whole track each frame, most of it off the screen, and working all of it out
+// cost Rush 2's page two fifths of its presents in a race.
+//
+// The code is here, not in rt64_framebuffer_renderer.cpp, so that the lines it adds there are few, and stay off the
+// ones a game's own change to that file is likely to touch.
 
 #pragma once
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
+#include "../include/rt64_extended_gbi.h"
 #include "hle/rt64_game_call.h"
 #include "hle/rt64_workload.h"
 #include "shared/rt64_f3d_defines.h"
@@ -135,13 +146,17 @@ namespace RT64 {
         };
 
         // A triangle of the call being drawn: its corners' screen positions, depths and keys, its depth slope a render
-        // pixel across and down (0 for one that covers less than a render pixel), and its layer.
+        // pixel across and down (0 for one that covers less than a render pixel), its layer, and whether every corner is
+        // in front of the camera (one that isn't is drawn clipped, and its screen positions don't bound what it covers).
         struct CallTriangle {
             Triangle triangle;
             float z[3];
             uint64_t k[3];
+            uint64_t key;
             float slope;
             uint32_t layer;
+            bool offScreen;
+            bool inFront;
         };
 
         // The call's triangles so far, and their corners' keys, each with the triangles it is a corner of.
@@ -183,8 +198,23 @@ namespace RT64 {
         static bool inside(const Triangle &t, float px, float py) {
             const float d0 = (t.x[1] - t.x[0]) * (py - t.y[0]) - (t.y[1] - t.y[0]) * (px - t.x[0]);
             const float d1 = (t.x[2] - t.x[1]) * (py - t.y[1]) - (t.y[2] - t.y[1]) * (px - t.x[1]);
+            if (!(((d0 > 0.0f) && (d1 > 0.0f)) || ((d0 < 0.0f) && (d1 < 0.0f)))) {
+                return false;
+            }
+
             const float d2 = (t.x[0] - t.x[2]) * (py - t.y[2]) - (t.y[0] - t.y[2]) * (px - t.x[2]);
-            return ((d0 > 0.0f) && (d1 > 0.0f) && (d2 > 0.0f)) || ((d0 < 0.0f) && (d1 < 0.0f) && (d2 < 0.0f));
+            return (d0 > 0.0f) ? (d2 > 0.0f) : (d2 < 0.0f);
+        }
+
+        // Whether a triangle's box misses the box of the points it is tested with: then none of them is inside it.
+        static bool missesBox(const Triangle &t, float minX, float maxX, float minY, float maxY) {
+            return (std::max({ t.x[0], t.x[1], t.x[2] }) < minX) || (std::min({ t.x[0], t.x[1], t.x[2] }) > maxX) ||
+                (std::max({ t.y[0], t.y[1], t.y[2] }) < minY) || (std::min({ t.y[0], t.y[1], t.y[2] }) > maxY);
+        }
+
+        // Which side of the line from a to b a point is on, by the sign.
+        static float side(float ax, float ay, float bx, float by, float px, float py) {
+            return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
         }
 
         // The depth of the plane through a call's triangle's corners at a screen position.
@@ -223,7 +253,62 @@ namespace RT64 {
                 return 0.0f;
             }
 
+            // What a triangle wholly off the screen is under or lies over can't show, so it is left out: one with every
+            // corner behind the camera, or past one side of the call's scissor by more than a quarter of its width or
+            // height (what lies under an overlay that reaches onto the screen is kept), for a scissor at the screen's own
+            // origin. A triangle's native screen positions are placed as its scissor is, whether the picture is widened
+            // to the window or kept 4:3 in its middle, unless its viewport has an extended origin: one's are tested
+            // only up and down. The file's header says what that changes.
             const size_t positions = drawData.posScreen.size();
+            const size_t transformed = drawData.posTransformed.size();
+            const FixedRect &scissor = call.callDesc.scissorRect;
+            const bool scissorSet = !scissor.isEmpty() && (call.callDesc.scissorLeftOrigin == G_EX_ORIGIN_NONE) &&
+                (call.callDesc.scissorRightOrigin == G_EX_ORIGIN_NONE);
+            float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+            if (scissorSet) {
+                const float left = float(scissor.ulx) / 4.0f, right = float(scissor.lrx) / 4.0f;
+                const float top = float(scissor.uly) / 4.0f, bottom = float(scissor.lry) / 4.0f;
+                minX = left - (right - left) / 4.0f;
+                maxX = right + (right - left) / 4.0f;
+                minY = top - (bottom - top) / 4.0f;
+                maxY = bottom + (bottom - top) / 4.0f;
+            }
+
+            auto offScreen = [&](const uint32_t (&v)[3]) {
+                if ((v[0] < transformed) && (v[1] < transformed) && (v[2] < transformed) &&
+                    !(drawData.posTransformed[v[0]][3] > 0.0f) && !(drawData.posTransformed[v[1]][3] > 0.0f) && !(drawData.posTransformed[v[2]][3] > 0.0f))
+                {
+                    return true;
+                }
+
+                if (!scissorSet || (v[0] >= transformed) || (v[1] >= transformed) || (v[2] >= transformed)) {
+                    return false;
+                }
+
+                // Only a triangle wholly in front of the camera is where its screen positions say.
+                for (uint32_t j = 0; j < 3; j++) {
+                    if (!(drawData.posTransformed[v[j]][3] > 0.0f)) {
+                        return false;
+                    }
+                }
+
+                const hlslpp::float3 &a = drawData.posScreen[v[0]], &b = drawData.posScreen[v[1]], &c = drawData.posScreen[v[2]];
+                const float ax = float(a[0]), bx = float(b[0]), cx = float(c[0]);
+                const float ay = float(a[1]), by = float(b[1]), cy = float(c[1]);
+                if (((ay < minY) && (by < minY) && (cy < minY)) || ((ay > maxY) && (by > maxY) && (cy > maxY))) {
+                    return true;
+                }
+
+                for (uint32_t j = 0; j < 3; j++) {
+                    const size_t transformsIndex = (v[j] < drawData.viewProjIndices.size()) ? drawData.viewProjIndices[v[j]] : SIZE_MAX;
+                    if ((transformsIndex >= drawData.viewportOrigins.size()) || (drawData.viewportOrigins[transformsIndex] != G_EX_ORIGIN_NONE)) {
+                        return false;
+                    }
+                }
+
+                return ((ax < minX) && (bx < minX) && (cx < minX)) || ((ax > maxX) && (bx > maxX) && (cx > maxX));
+            };
+
             bool overlays = false;
             float slope = 0.0f;
             float underDepth = 0.0f;
@@ -233,7 +318,10 @@ namespace RT64 {
             for (uint32_t i = call.meshDesc.faceIndicesStart; i < indexEnd; i += 3) {
                 const uint32_t v[3] = { drawData.faceIndices[i], drawData.faceIndices[i + 1], drawData.faceIndices[i + 2] };
                 CallTriangle self = {};
-                if ((v[0] >= positions) || (v[1] >= positions) || (v[2] >= positions)) {
+                if ((v[0] >= positions) || (v[1] >= positions) || (v[2] >= positions) || offScreen(v)) {
+                    // In the layer of the triangle before it, so that it doesn't split a run.
+                    self.layer = callTriangles.empty() ? 0 : callTriangles.back().layer;
+                    self.offScreen = true;
                     callTriangles.push_back(self);
                     continue;
                 }
@@ -244,6 +332,10 @@ namespace RT64 {
                     self.z[j] = float(drawData.posScreen[v[j]][2]);
                     self.k[j] = cornerKey(drawData.posScreen[v[j]]);
                 }
+
+                const size_t transformed = drawData.posTransformed.size();
+                self.inFront = (v[0] < transformed) && (v[1] < transformed) && (v[2] < transformed) &&
+                    (drawData.posTransformed[v[0]][3] > 0.0f) && (drawData.posTransformed[v[1]][3] > 0.0f) && (drawData.posTransformed[v[2]][3] > 0.0f);
 
                 // The triangle's depth slope a render pixel across and down, from its corners' native screen positions.
                 // One that covers less than a render pixel is left out: seen edge on, its slope is no measure of the
@@ -269,25 +361,83 @@ namespace RT64 {
                     out[j][3] = (c0 + c1 + 4.0f * c2) / 6.0f;
                 }
 
+                const float pMinX = std::min({ px[0], px[1], px[2], px[3] }), pMaxX = std::max({ px[0], px[1], px[2], px[3] });
+                const float pMinY = std::min({ py[0], py[1], py[2], py[3] }), pMaxY = std::max({ py[0], py[1], py[2], py[3] });
+
                 // A layer over an earlier triangle of its own call that it shares a corner with, lies over and is on the
-                // plane of, the layer above the highest such.
+                // plane of, the layer above the highest such. Each such triangle is tested once, however many corners it
+                // shares, and one that shares an edge with it with its third corner on the edge's other side, beside it as
+                // a mesh's triangles are, lies under none of its points when both are wholly in front of the camera: most of
+                // a call's are its neighbours in a mesh.
                 const uint64_t (&k)[3] = self.k;
-                const uint64_t selfKey = triangleKey(k[0], k[1], k[2]);
+                self.key = triangleKey(k[0], k[1], k[2]);
                 if (self.slope > 0.0f) {
+                    auto liesOver = [&](const CallTriangle &under) {
+                        if ((under.slope <= 0.0f) || (under.layer + 1 <= self.layer) || (under.key == self.key) ||
+                            missesBox(under.triangle, pMinX, pMaxX, pMinY, pMaxY))
+                        {
+                            return;
+                        }
+
+                        for (uint32_t j = 0; j < 4; j++) {
+                            if (inside(under.triangle, px[j], py[j]) && (std::abs(planeDepth(under, px[j], py[j]) - pz[j]) <= 2.0f * self.slope)) {
+                                self.layer = under.layer + 1;
+                                break;
+                            }
+                        }
+                    };
+
+                    constexpr uint32_t MaxUnders = 64;
+                    uint32_t unders[MaxUnders];
+                    uint32_t underCount = 0;
+                    bool tooMany = false;
                     for (uint64_t key : k) {
                         callCorners.forEach(key, [&](uint32_t underIndex) {
-                            const CallTriangle &under = callTriangles[underIndex];
-                            if ((under.slope <= 0.0f) || (under.layer + 1 <= self.layer) || (triangleKey(under.k[0], under.k[1], under.k[2]) == selfKey)) {
-                                return;
-                            }
-
-                            for (uint32_t j = 0; j < 4; j++) {
-                                if (inside(under.triangle, px[j], py[j]) && (std::abs(planeDepth(under, px[j], py[j]) - pz[j]) <= 2.0f * self.slope)) {
-                                    self.layer = under.layer + 1;
-                                    break;
+                            for (uint32_t u = 0; u < underCount; u++) {
+                                if (unders[u] == underIndex) {
+                                    return;
                                 }
                             }
+
+                            if (underCount < MaxUnders) {
+                                unders[underCount++] = underIndex;
+                            }
+                            else {
+                                tooMany = true;
+                            }
                         });
+                    }
+
+                    if (tooMany) {
+                        for (uint64_t key : k) {
+                            callCorners.forEach(key, [&](uint32_t underIndex) { liesOver(callTriangles[underIndex]); });
+                        }
+                    }
+                    else {
+                        for (uint32_t u = 0; u < underCount; u++) {
+                            const CallTriangle &under = callTriangles[unders[u]];
+                            int32_t ownCorner = -1, underCorner = -1;
+                            uint32_t sharedCorners = 0;
+                            for (uint32_t j = 0; j < 3; j++) {
+                                const bool selfShares = (k[j] == under.k[0]) || (k[j] == under.k[1]) || (k[j] == under.k[2]);
+                                const bool underShares = (under.k[j] == k[0]) || (under.k[j] == k[1]) || (under.k[j] == k[2]);
+                                sharedCorners += selfShares ? 1 : 0;
+                                ownCorner = selfShares ? ownCorner : int32_t(j);
+                                underCorner = underShares ? underCorner : int32_t(j);
+                            }
+
+                            if ((sharedCorners == 2) && (ownCorner >= 0) && (underCorner >= 0) && self.inFront && under.inFront) {
+                                const uint32_t a = (ownCorner + 1) % 3, b = (ownCorner + 2) % 3;
+                                const float *x = self.triangle.x, *y = self.triangle.y;
+                                const float ownSide = side(x[a], y[a], x[b], y[b], x[ownCorner], y[ownCorner]);
+                                const float underSide = side(x[a], y[a], x[b], y[b], under.triangle.x[underCorner], under.triangle.y[underCorner]);
+                                if (((ownSide > 0.0f) && (underSide < 0.0f)) || ((ownSide < 0.0f) && (underSide > 0.0f))) {
+                                    continue;
+                                }
+                            }
+
+                            liesOver(under);
+                        }
                     }
                 }
 
@@ -306,12 +456,17 @@ namespace RT64 {
                     continue;
                 }
 
-                if (!triangleKeys.contains(selfKey)) {
+                if (!triangleKeys.contains(self.key)) {
                     // It lies over an earlier triangle it shares a corner with where a point inside it, its middle or one
-                    // nearer a corner, is inside that triangle: one laid beside earlier triangles only meets them.
+                    // nearer a corner, is inside that triangle: one laid beside earlier triangles only meets them. One
+                    // that could raise neither overlays nor underDepth isn't tested.
                     for (uint64_t key : k) {
                         corners.forEach(key, [&](uint32_t underIndex) {
                             const Triangle &under = triangles[underIndex];
+                            if ((overlays && (under.overlayDepth <= underDepth)) || missesBox(under, pMinX, pMaxX, pMinY, pMaxY)) {
+                                return;
+                            }
+
                             for (uint32_t j = 0; j < 4; j++) {
                                 if (inside(under, px[j], py[j])) {
                                     overlays = true;
@@ -352,9 +507,7 @@ namespace RT64 {
             if (otherMode.zUpd()) {
                 for (uint32_t t = 0; t < uint32_t(callTriangles.size()); t++) {
                     const CallTriangle &self = callTriangles[t];
-                    const uint32_t i = call.meshDesc.faceIndicesStart + t * 3;
-                    const uint32_t v[3] = { drawData.faceIndices[i], drawData.faceIndices[i + 1], drawData.faceIndices[i + 2] };
-                    if ((v[0] >= positions) || (v[1] >= positions) || (v[2] >= positions)) {
+                    if (self.offScreen) {
                         continue;
                     }
 
@@ -365,20 +518,25 @@ namespace RT64 {
                     Triangle triangle = self.triangle;
                     triangle.overlayDepth = layerOverlayDepth(overlayDepth, self.layer, layerDepth);
                     triangles.push_back(triangle);
-                    triangleKeys.insert(triangleKey(self.k[0], self.k[1], self.k[2]), 0);
+                    triangleKeys.insert(self.key, 0);
                 }
             }
 
             return overlayDepth;
         }
 
-        // Forgets every triangle, for a pair drawn again from its first call. The containers keep their memory.
+        // Whether it still holds another pair's triangles, or an earlier present's, until reset() is called.
+        bool stale = false;
+
+        // Forgets every triangle, for a pair drawn again from its first call. The containers keep their memory, and the
+        // maps as many buckets as they had, so a frame's corners are not hashed again each time they double.
         void reset() {
             callTriangles.clear();
             callCorners.clear();
-            corners.clear();
+            corners.clear(corners.entries.size());
             triangles.clear();
-            triangleKeys.clear();
+            triangleKeys.clear(triangleKeys.entries.size());
+            stale = false;
         }
     };
 
@@ -436,7 +594,7 @@ namespace RT64 {
                 (calls[cursor].scaleX == scaleX) && (calls[cursor].scaleY == scaleY);
             if (!same) {
                 // The overlays as the kept calls before this one leave them.
-                if (drawn > cursor) {
+                if (overlays.stale || (drawn > cursor)) {
                     overlays.reset();
                     drawn = 0;
                 }
@@ -472,8 +630,9 @@ namespace RT64 {
         std::vector<CoplanarOverlayPair> pairs;
         uint64_t uses = 0;
 
-        // The triangles and corners of the pair begun last, as far as it has drawn (its drawn): emptied as each pair
-        // begins, which is cheap, as they keep their memory. A pair whose calls all match its kept ones never reads them.
+        // The triangles and corners of the pair begun last, as far as it has drawn (its drawn): marked stale as each pair
+        // begins, and emptied only when it draws a call it has not kept, as they keep their memory. A pair whose calls all
+        // match its kept ones never reads them.
         CoplanarOverlays overlays;
         std::vector<CoplanarOverlays::Run> replayRuns;
 
@@ -485,7 +644,7 @@ namespace RT64 {
         // least lately used one, forgotten.
         CoplanarOverlayPair &begin(uint64_t workloadId, uint32_t fbPairIndex) {
             CoplanarOverlayPair &pair = beginPair(workloadId, fbPairIndex);
-            overlays.reset();
+            overlays.stale = true;
             pair.drawn = 0;
             pair.overlaysPtr = &overlays;
             pair.replayRunsPtr = &replayRuns;
