@@ -1179,9 +1179,54 @@ namespace RT64 {
         // frame as the box opens and closes, and the run from the start went on past a culled glyph to the next font
         // page: 18 of the bio's glyphs had another glyph for their own and were drawn where the game put them in the
         // frames between, the rest of their lines gliding past them.
+        // And there, a run stops at a pair that moved farther than the rect's shorter side where a look-alike of either
+        // is a quarter as far or less from the other, and less than the rect's longer side (movedLess): the order went
+        // on past a rect come or gone of the same picture as those beside it, each taking the one a place along, which
+        // the look-alike beside it is. Mario Party 3's Vine With Me draws its canopy and its trunks as rows of strips
+        // 124 and 150 pixels wide, and as a row scrolls a strip comes in past the scissor's right edge at its end: the
+        // run from the end paired that strip with the one 139.5 or 148 pixels left of it, and each strip before it
+        // with the one before its own, a few pixels away, so in the frames between the strips slid most of their
+        // width across the picture against the leaves around them, the background snapping sideways a few times a
+        // second. A quarter as far, not just nearer: a line of text drawn twice for its shadow, a pixel apart, has a
+        // look-alike of every glyph nearer than the glyph's own as the line slides a few pixels a game frame.
+        auto nearerLookAlike = [&](size_t c, size_t p) {
+            const DrawCall &a = *curRects[c].call;
+            const DrawCall &b = *prevRects[p].call;
+            if (untextured || (curRects.size() == prevRects.size())) {
+                return false;
+            }
+
+            auto moveOf = [](const DrawCall &x, const DrawCall &y) {
+                return std::max(abs(y.gameRect.ulx - x.gameRect.ulx), abs(y.gameRect.uly - x.gameRect.uly));
+            };
+
+            const int32_t shorter = std::min(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
+            const int32_t move = moveOf(a, b);
+            if (move <= shorter) {
+                return false;
+            }
+
+            for (size_t j = 0; j < prevRects.size(); j++) {
+                const DrawCall &o = *prevRects[j].call;
+                if ((j != p) && ((moveOf(a, o) * 4) <= move) && movedLess(a, o) && sameLook(a, o) && sameCorners(curRects[c], prevRects[j], true)) {
+                    return true;
+                }
+            }
+
+            for (size_t k = 0; k < curRects.size(); k++) {
+                const DrawCall &o = *curRects[k].call;
+                if ((k != c) && ((moveOf(o, b) * 4) <= move) && movedLess(o, b) && sameLook(o, b) && sameCorners(curRects[k], prevRects[p], true)) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
         auto sameInOrder = [&](size_t c, size_t p) {
             return sameLook(*curRects[c].call, *prevRects[p].call) &&
-                (untextured || (curRects.size() == prevRects.size()) || sameCorners(curRects[c], prevRects[p], true));
+                (untextured || (curRects.size() == prevRects.size()) || sameCorners(curRects[c], prevRects[p], true)) &&
+                !nearerLookAlike(c, p);
         };
 
         const size_t commonCount = std::min(curRects.size(), prevRects.size());
