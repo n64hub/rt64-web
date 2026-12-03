@@ -27,9 +27,12 @@
 // overlayRunCount, in the renderer's coplanarRunVector), and pulls each one's viewport's far end in by it. It keeps what
 // each call got for the presents after the first that draw the same workload (CoplanarOverlayPair, below): a game frame
 // is presented several times at a display's rate, and working it out again at each cost a page most of its presents.
-// The corners are kept in flat maps (CoplanarCornerMap), which allocate nothing once grown. The code is here,
-// not in rt64_framebuffer_renderer.cpp, so that the lines it adds there are few, and stay off the ones a game's own
-// change to that file is likely to touch.
+// The triangles and corners a call is worked out against are not kept with the pair: one set of them serves every
+// pair, since a pair needs them again only where a call differs from the one kept, and then rebuilds them from its
+// kept calls. Kept with each pair, they held up to 32 copies of a large scene's (about 4 MB each where a racing game
+// draws a whole track), enough to run a page's heap out. The corners are in flat maps (CoplanarCornerMap), which
+// allocate nothing once grown. The code is here, not in rt64_framebuffer_renderer.cpp, so that the lines it adds there
+// are few, and stay off the ones a game's own change to that file is likely to touch.
 
 #pragma once
 
@@ -385,7 +388,8 @@ namespace RT64 {
     // indices and calls, fixed once its RSP work is done, and on the scales and drawsNothing given with it, which are
     // kept and compared. A call that differs from the one kept at its place in the pair (another scale after a resize, a
     // workload drawn only up to a call in the debugger) has its own worked out again, after the overlays are brought up
-    // to it by drawing the kept calls before it again.
+    // to it by drawing the kept calls before it again, in the pairs' shared overlays (CoplanarOverlayPairs), emptied as
+    // each pair begins.
     struct CoplanarOverlayPair {
         struct Call {
             const GameCall *call;
@@ -402,12 +406,15 @@ namespace RT64 {
         uint64_t lastUse = 0;
         std::vector<Call> calls;
         std::vector<CoplanarOverlays::Run> runs;
-        CoplanarOverlays overlays;
-        std::vector<CoplanarOverlays::Run> replayRuns;
 
-        // How many of the kept calls the overlays have drawn, and the place of this present's next call.
+        // How many of the kept calls the shared overlays have drawn since this pair began, and the place of this present's
+        // next call.
         uint32_t drawn = 0;
         uint32_t cursor = 0;
+
+        // The shared overlays and their scratch runs, set by CoplanarOverlayPairs::begin().
+        CoplanarOverlays *overlaysPtr = nullptr;
+        std::vector<CoplanarOverlays::Run> *replayRunsPtr = nullptr;
 
         // Forgets every call, for another workload's pair.
         void reset(uint64_t newWorkloadId, uint32_t newFbPairIndex) {
@@ -415,7 +422,6 @@ namespace RT64 {
             fbPairIndex = newFbPairIndex;
             calls.clear();
             runs.clear();
-            overlays.reset();
             drawn = 0;
             cursor = 0;
         }
@@ -424,6 +430,8 @@ namespace RT64 {
         float draw(const DrawData &drawData, const GameCall &call, bool drawsNothing, float scaleX, float scaleY,
             std::vector<CoplanarOverlays::Run> &frameRuns, uint32_t &runStart, uint32_t &runCount)
         {
+            CoplanarOverlays &overlays = *overlaysPtr;
+            std::vector<CoplanarOverlays::Run> &replayRuns = *replayRunsPtr;
             const bool same = (cursor < calls.size()) && (calls[cursor].call == &call) && (calls[cursor].drawsNothing == drawsNothing) &&
                 (calls[cursor].scaleX == scaleX) && (calls[cursor].scaleY == scaleY);
             if (!same) {
@@ -458,11 +466,16 @@ namespace RT64 {
         }
     };
 
-    // The pairs of the workloads presented lately, more than a present draws.
+    // The pairs of the workloads presented lately, more than a present draws, and the overlays they share.
     struct CoplanarOverlayPairs {
         static constexpr size_t MaxPairs = 32;
         std::vector<CoplanarOverlayPair> pairs;
         uint64_t uses = 0;
+
+        // The triangles and corners of the pair begun last, as far as it has drawn (its drawn): emptied as each pair
+        // begins, which is cheap, as they keep their memory. A pair whose calls all match its kept ones never reads them.
+        CoplanarOverlays overlays;
+        std::vector<CoplanarOverlays::Run> replayRuns;
 
         // A workload still being recorded has no id yet (0) and grows between draws (the framebuffers State draws to
         // RDRAM): its pairs are worked out each time, in this one, never kept.
@@ -471,6 +484,16 @@ namespace RT64 {
         // The pair a workload's framebuffer pair is drawn with, from its first call: the one kept for it, or else the
         // least lately used one, forgotten.
         CoplanarOverlayPair &begin(uint64_t workloadId, uint32_t fbPairIndex) {
+            CoplanarOverlayPair &pair = beginPair(workloadId, fbPairIndex);
+            overlays.reset();
+            pair.drawn = 0;
+            pair.overlaysPtr = &overlays;
+            pair.replayRunsPtr = &replayRuns;
+            return pair;
+        }
+
+    private:
+        CoplanarOverlayPair &beginPair(uint64_t workloadId, uint32_t fbPairIndex) {
             if (workloadId == 0) {
                 unrecorded.reset(0, fbPairIndex);
                 return unrecorded;
