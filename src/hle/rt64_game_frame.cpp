@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <limits>
 
 #include "common/rt64_math.h"
 
@@ -602,6 +603,16 @@ namespace RT64 {
         // and what it draws would be interpolated from another camera's place for a frame. So the longer list's extra
         // workloads are left out where the cameras of the pairs that are left differ the least, still in order.
         //
+        // Two lists can also be shifted by one with as many workloads or not: a split screen's frame that begins a
+        // workload later or earlier than the frame before (Mario Party 3's four-player races, several times a minute
+        // where a frame draws one workload less, and about once in 11,000 frames where both draw all eight) paired
+        // every quarter with another's. So one workload more is also left out of each list, again where the cameras of
+        // the pairs left differ the least, and that pairing is taken when its pairs' cameras differ on average less
+        // than a quarter as much as the other's. Only the ratio counts: those races' quarters have cameras that differ
+        // by less than 1.5 in all, so no difference is too small to tell two cameras apart. A pairing that only leaves
+        // out pairs of the first (the same workloads of both lists, a camera that moved far or cut) is never taken:
+        // those pairs' cameras just moved, and the lists aren't shifted.
+        //
         // A workload's camera is its first perspective projection's, or its first orthographic one's if it has none.
         auto workloadCamera = [&](uint32_t workloadIndex) -> const Projection * {
             const Workload &workload = workloadQueue.workloads[workloadIndex];
@@ -641,43 +652,81 @@ namespace RT64 {
             return std::isfinite(difference) ? difference : 1e12;
         };
 
-        // Every workload of the shorter list is paired with one of the longer's, in order, for the least difference in
-        // all: cost(i, j) is the least for the longer's first i and the shorter's first j.
+        // A pairing leaves out s of the shorter list's workloads and n - m + s of the longer's, in order, for the least
+        // difference in all: cost(s, i, j) is the least for the longer's first i and the shorter's first j, infinite
+        // where they can't leave out that many.
         const bool curLonger = curDrawn.size() > prevDrawn.size();
         const std::vector<uint32_t> &longer = curLonger ? curDrawn : prevDrawn;
         const std::vector<uint32_t> &shorter = curLonger ? prevDrawn : curDrawn;
         const size_t n = longer.size();
         const size_t m = shorter.size();
-        auto pairDifference = [&](size_t i, size_t j) {
-            return curLonger ? cameraDifference(longer[i], shorter[j]) : cameraDifference(shorter[j], longer[i]);
-        };
+        thread_local std::vector<double> differences;
+        differences.resize(n * m);
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = 0; j < m; j++) {
+                differences[i * m + j] = curLonger ? cameraDifference(longer[i], shorter[j]) : cameraDifference(shorter[j], longer[i]);
+            }
+        }
 
         thread_local std::vector<double> costs;
-        costs.assign((n + 1) * (m + 1), 0.0);
-        auto cost = [&](size_t i, size_t j) -> double & { return costs[i * (m + 1) + j]; };
-        for (size_t i = 1; i <= n; i++) {
-            for (size_t j = 1; (j <= m) && (j <= i); j++) {
-                const double paired = cost(i - 1, j - 1) + pairDifference(i - 1, j - 1);
-                cost(i, j) = (j < i) ? std::min(paired, cost(i - 1, j)) : paired;
+        costs.assign(2 * (n + 1) * (m + 1), std::numeric_limits<double>::infinity());
+        auto cost = [&](size_t s, size_t i, size_t j) -> double & { return costs[(s * (n + 1) + i) * (m + 1) + j]; };
+        cost(0, 0, 0) = 0.0;
+        for (size_t s = 0; s < 2; s++) {
+            for (size_t i = 0; i <= n; i++) {
+                for (size_t j = 0; j <= m; j++) {
+                    double &c = cost(s, i, j);
+                    if ((i > 0) && (j > 0)) {
+                        c = std::min(c, cost(s, i - 1, j - 1) + differences[(i - 1) * m + (j - 1)]);
+                    }
+
+                    if (i > 0) {
+                        c = std::min(c, cost(s, i - 1, j));
+                    }
+
+                    if ((s > 0) && (j > 0)) {
+                        c = std::min(c, cost(s - 1, i, j - 1));
+                    }
+                }
             }
         }
 
         // Walked back from the end, a tie leaves out the later workload, so lists whose cameras all agree keep the
         // pairing in order.
-        size_t i = n;
-        size_t j = m;
-        while (j > 0) {
-            if ((j < i) && (cost(i - 1, j) <= cost(i, j))) {
-                i--;
-                continue;
+        auto walk = [&](size_t s, std::vector<std::pair<uint32_t, uint32_t>> &pairs) {
+            pairs.clear();
+            size_t i = n;
+            size_t j = m;
+            while (j > 0) {
+                if ((i > 0) && (cost(s, i - 1, j) <= cost(s, i, j))) {
+                    i--;
+                }
+                else if ((s > 0) && (cost(s - 1, i, j - 1) <= cost(s, i, j))) {
+                    s--;
+                    j--;
+                }
+                else {
+                    pairs.emplace_back(curLonger ? longer[i - 1] : shorter[j - 1], curLonger ? shorter[j - 1] : longer[i - 1]);
+                    i--;
+                    j--;
+                }
             }
 
-            drawnPairs.emplace_back(curLonger ? longer[i - 1] : shorter[j - 1], curLonger ? shorter[j - 1] : longer[i - 1]);
-            i--;
-            j--;
-        }
+            std::reverse(pairs.begin(), pairs.end());
+        };
 
-        std::reverse(drawnPairs.begin(), drawnPairs.end());
+        walk(0, drawnPairs);
+        if ((m >= 2) && ((cost(1, n, m) / double(m - 1)) * 4.0 < (cost(0, n, m) / double(m)))) {
+            thread_local std::vector<std::pair<uint32_t, uint32_t>> shiftedPairs;
+            walk(1, shiftedPairs);
+            const bool shifted = std::any_of(shiftedPairs.begin(), shiftedPairs.end(), [&](const std::pair<uint32_t, uint32_t> &pair) {
+                return std::find(drawnPairs.begin(), drawnPairs.end(), pair) == drawnPairs.end();
+            });
+
+            if (shifted) {
+                drawnPairs.swap(shiftedPairs);
+            }
+        }
     }
 #endif
 
@@ -2493,8 +2542,9 @@ namespace RT64 {
         workloadsModified.clear();
 
 #if RT64_GAME_FRAME_WORKLOADS
-        // The workloads of a frame that draw are paired with the frame before's in their order, and one that draws
-        // nothing (a task of the game's that isn't a display list) is left out, so it can't shift the rest.
+        // The workloads of a frame that draw are paired with the frame before's by their cameras (alignDrawnWorkloads),
+        // and one that draws nothing (a task of the game's that isn't a display list) is left out, so it can't shift
+        // the rest.
         thread_local std::vector<uint32_t> curDrawn;
         thread_local std::vector<uint32_t> prevDrawn;
         auto drawnWorkloads = [&](const std::vector<uint32_t> &frameWorkloads, std::vector<uint32_t> &drawn) {
@@ -2515,16 +2565,12 @@ namespace RT64 {
         thread_local std::vector<std::pair<uint32_t, uint32_t>> drawnPairs;
         drawnPairs.clear();
 #if RT64_GAME_FRAME_WORKLOADS
-        if (curDrawn.size() != prevDrawn.size()) {
-            alignDrawnWorkloads(workloadQueue, curDrawn, prevDrawn, drawnPairs);
+        alignDrawnWorkloads(workloadQueue, curDrawn, prevDrawn, drawnPairs);
+#else
+        for (uint32_t w = 0; (w < curDrawn.size()) && (w < prevDrawn.size()); w++) {
+            drawnPairs.emplace_back(curDrawn[w], prevDrawn[w]);
         }
-        else
 #endif
-        {
-            for (uint32_t w = 0; (w < curDrawn.size()) && (w < prevDrawn.size()); w++) {
-                drawnPairs.emplace_back(curDrawn[w], prevDrawn[w]);
-            }
-        }
 
         for (const std::pair<uint32_t, uint32_t> &drawnPair : drawnPairs) {
             const uint32_t curWorkloadIndex = drawnPair.first;
