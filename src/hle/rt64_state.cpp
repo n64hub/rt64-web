@@ -1287,6 +1287,7 @@ namespace RT64 {
         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
         const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
         const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
+        const bool forcePointFiltering = ext.enhancementConfig->textureFilter.forcePoint;
         const bool usesHDR = ext.shaderLibrary->usesHDR;
         const std::vector<uint32_t> &faceIndices = workload.drawData.faceIndices;
         uint32_t faceIndex = uint32_t(workload.drawRanges.faceIndices.first);
@@ -1320,6 +1321,10 @@ namespace RT64 {
 
                     shaderDesc.colorCombiner = callDesc.colorCombiner;
                     shaderDesc.otherMode = callDesc.otherMode;
+                    if (forcePointFiltering) {
+                        shaderDesc.otherMode.H &= ~(3U << G_MDSFT_TEXTFILT);
+                    }
+
                     shaderDesc.flags = {};
 
                     // Check if the blender uses a standard fog cycle. We override it and indicate it on
@@ -1343,7 +1348,7 @@ namespace RT64 {
                     const bool oneCycleHardwareBug = (callDesc.otherMode.cycleType() == G_CYC_1CYCLE);
                     auto &flags = shaderDesc.flags;
                     flags.rect = (proj.type == Projection::Type::Rectangle);
-                    flags.linearFiltering = linearFiltering || forceLinearFiltering;
+                    flags.linearFiltering = !forcePointFiltering && (linearFiltering || forceLinearFiltering);
                     flags.usesTexture0 = callDesc.colorCombiner.usesTexture(callDesc.otherMode, 0, oneCycleHardwareBug);
                     flags.usesTexture1 = callDesc.colorCombiner.usesTexture(callDesc.otherMode, 1, oneCycleHardwareBug);
                     flags.blenderApproximation = static_cast<unsigned>(blenderEmuReqs.approximateEmulation);
@@ -2776,6 +2781,7 @@ namespace RT64 {
                     ImGui::Text("Textures");
                     ImGui::Indent();
                     enhanceConfigChanged = ImGui::Checkbox("Scale LOD", &enhancementConfig.textureLOD.scale) || enhanceConfigChanged;
+                    enhanceConfigChanged = ImGui::Checkbox("Force Point Filtering", &enhancementConfig.textureFilter.forcePoint) || enhanceConfigChanged;
                     ImGui::Unindent();
 
                     ImGui::EndTabItem();

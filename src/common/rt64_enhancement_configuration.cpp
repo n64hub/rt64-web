@@ -16,5 +16,6 @@ namespace RT64 {
         s2dex.fixBilerpMismatch = true;
         s2dex.framebufferFastPath = true;
         textureLOD.scale = false;
+        textureFilter.forcePoint = false;
     }
 };
