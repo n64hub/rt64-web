@@ -745,6 +745,36 @@ namespace RT64 {
                         nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, fbPair.viewportRect.bottom(true))));
                     }
 
+#               if RT64_INTERPOLATE_RECT_SCROLLS
+                    // So does a rect the frames between draw between where the game frame before drew it and where this
+                    // one does (rectMoves): the height is at least the bottom the frame before drew it to, inside its
+                    // scissor. A pass of rects alone has no viewport to go by: Mario Party 2 draws a minigame's title, as
+                    // its bubble rises in at the minigame's intro, in a pass of its own of one rect a letter, and with the
+                    // height at the letters' bottom in each game frame, the frames between cut their last rows off along
+                    // a straight line, where the letters' bottom had risen to.
+                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
+                        const std::vector<hlslpp::float4> &rectMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
+                        for (uint32_t p = 0; (p < fbPair.projectionCount) && !rectMoves.empty(); p++) {
+                            const Projection &proj = fbPair.projections[p];
+                            for (uint32_t d = 0; d < proj.gameCallCount; d++) {
+                                const DrawCall &call = proj.gameCalls[d].callDesc;
+                                if ((call.callIndex >= rectMoves.size()) || call.scissorRect.isNull()) {
+                                    continue;
+                                }
+
+                                const float moveBottom = rectMoves[call.callIndex].w;
+                                if (moveBottom <= 0.0f) {
+                                    continue;
+                                }
+
+                                const int32_t bottomBefore = int32_t(std::ceil(float(call.rect.lry) / 4.0f + moveBottom));
+                                const int32_t drawnBefore = std::min(bottomBefore, call.scissorRect.bottom(true));
+                                nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, drawnBefore)));
+                            }
+                        }
+                    }
+#               endif
+
                     // When the target is much bigger than the reference height, we reduce the resolution scaling (but clamped to 1.0).
                     const uint32_t heightThreshold = (workload.viFbSize[1] > 0) ? ((workload.viFbSize[1] * 3) / 2) : 360;
                     uint32_t downsampleMultiplier = workloadConfig.downsampleMultiplier;
