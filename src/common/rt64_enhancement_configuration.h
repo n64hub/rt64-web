@@ -21,6 +21,11 @@ namespace RT64 {
 
             Mode mode;
             bool removeBlackBorders;
+
+            // A game frame whose workload is done is presented at the display's next refresh, in place of the frames
+            // interpolated from the frame before that still wait to be shown. Without it those are each shown at their
+            // own refresh first, so the new frame waits a refresh more. Off unless a game sets it (its input lag option).
+            bool newestFrameFirst;
         };
         
         struct Rect {

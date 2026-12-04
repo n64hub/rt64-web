@@ -118,6 +118,7 @@ namespace RT64 {
         hlslpp::float2 resolutionScale;
         EnhancementConfiguration::Presentation::Mode presentationMode;
         bool removeBlackBorders;
+        bool newestFrameFirst;
         UserConfiguration::RefreshRate refreshRate;
         UserConfiguration::Filtering filtering;
         uint32_t viOriginalRate;
@@ -127,6 +128,7 @@ namespace RT64 {
             resolutionScale = ext.sharedResources->resolutionScale;
             presentationMode = ext.sharedResources->enhancementConfig.presentation.mode;
             removeBlackBorders = ext.sharedResources->enhancementConfig.presentation.removeBlackBorders;
+            newestFrameFirst = ext.sharedResources->enhancementConfig.presentation.newestFrameFirst;
             refreshRate = ext.sharedResources->userConfig.refreshRate;
             filtering = ext.sharedResources->userConfig.filtering;
             viOriginalRate = ext.sharedResources->viOriginalRate;
@@ -338,8 +340,63 @@ namespace RT64 {
             }
         }
         
+#   if !defined(__EMSCRIPTEN__)
+        // Whether a newer game frame than this present's is queued (NewerQueued) and drawn too (NewerDrawn), for
+        // newestFrameFirst. The presents queued after this one are this frame's again (a VI that shows it once more)
+        // until one of a newer workload.
+        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
+        // How long a frame's slot waits for a newer frame being drawn: about a quarter of a 60 Hz display's period, so
+        // one drawn later goes a period on, and its slot isn't held long past the time the display takes a frame.
+        constexpr int64_t NewestFrameWaitMicro = 4000;
+        auto newerFrame = [&]() {
+            const std::scoped_lock cursorLock(cursorMutex);
+            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
+                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
+                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
+                }
+            }
+
+            return NoNewer;
+        };
+#   endif
+
         for (int32_t i = 0; i < framesToPresent; i++) {
             uint32_t frameCountersNextPresented = 0;
+#       if !defined(__EMSCRIPTEN__)
+            // With newestFrameFirst, each present after this game frame's first waits for its refresh before it is
+            // drawn, not after, and gives way to a newer game frame drawn by then: the rest of this frame's presents
+            // are skipped. A newer frame queued but still being drawn is waited for, up to NewestFrameWaitMicro: the
+            // refreshes run a period apart from the present that started them, which the game's swap woke, so each
+            // came just as the next swap did, a little before that frame was drawn, and without the wait every frame
+            // would wait a period more.
+            if (newestFrameFirst && (i > 0)) {
+                if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
+                    PhaseTimer phaseTimer(this, PhaseSleep);
+                    Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+                }
+
+                NewerFrame newer = newerFrame();
+                if (newer == NewerQueued) {
+                    PhaseTimer phaseTimer(this, PhaseWorkload);
+                    const Timestamp drawnBy = Timer::current() + std::chrono::microseconds(NewestFrameWaitMicro);
+                    while ((newer == NewerQueued) && (Timer::current() < drawnBy)) {
+                        Timer::preciseSleepUntil(Timer::current() + std::chrono::microseconds(100));
+                        newer = newerFrame();
+                    }
+                }
+
+                if (newer == NewerDrawn) {
+                    {
+                        std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                        frameCounters.presented = frameCounters.count;
+                        frameCounters.shown = true;
+                    }
+
+                    ext.sharedResources->interpolatedCondition.notify_all();
+                    break;
+                }
+            }
+#       endif
             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
                 // Stall until the interpolated color target is available.
                 const uint32_t targetIndex = usingMSAA ? i : (i - 1);
