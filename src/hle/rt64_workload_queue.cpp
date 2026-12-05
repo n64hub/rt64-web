@@ -1279,6 +1279,20 @@ namespace RT64 {
         int processCursor = -1;
         bool frameReduction = false;
         uint32_t frameWorkloadCount = 0;
+#   if RT64_GAME_FRAME_WORKLOADS
+        // A frame that ended as soon as it was drawn (GameFrameEnd::Drawn) whose rest comes as the frame after it (frameRest)
+        // is drawn again with its rest, as one frame (mergeRest): the first workload of each of the last two frames drawn,
+        // the ticks as they were before the last one, and whether the frame drawn ended so (the writer is then kept short
+        // of the frame before it, which a frame drawn again is matched against).
+        int lastFrameCursor = -1;
+        int frameBeforeCursor = -1;
+        bool lastFrameDrawnEnd = false;
+        bool mergeRest = false;
+        bool keepFrameBefore = false;
+        int64_t lastFrameLogicalTicks = 0;
+        int64_t lastFrameDisplayTicks = 0;
+        bool lastFrameReduction = false;
+#   endif
         while (threadsRunning) {
             {
                 // With RT64_GAME_FRAME_WORKLOADS the workloads of a game frame are drawn together once it has ended
@@ -1360,13 +1374,58 @@ namespace RT64 {
                     lastFrameCut = ((frameEnd == GameFrameEnd::Wait) || (frameEnd == GameFrameEnd::HeldLimit) || (frameEnd == GameFrameEnd::QueueFull) ||
                         (frameEnd == GameFrameEnd::Drawn));
                     lastFrameEndedNext = (frameEnd == GameFrameEnd::NextFrame) || (frameEnd == GameFrameEnd::Drawn);
-#               endif
+
+                    // The rest of a frame that ended once drawn, with no present queued between them (so none showed the
+                    // frame cut short), is drawn with the frame, as one: the frame's workloads are still there, as the
+                    // writer was kept short of the frame before it. Drawn alone, its rest was a game frame of its own,
+                    // matched against the frame cut short and interpolated on its own, and the frame cut short was never
+                    // shown: Mario Party 3's Frigid Bridges draws its four players' views in turn, the fourth's water
+                    // after its view, and a frame cut before that water, or before the fourth view, showed that quarter
+                    // black with the water drawn over it, or its water opaque, for a frame (Drawn's count above).
+                    const uint32_t queueSize = uint32_t(workloads.size());
+                    const uint32_t restCount = frameWorkloadCount;
+                    mergeRest = frameRest && lastFrameDrawnEnd && (lastFrameCursor >= 0) && (frameBeforeCursor >= 0) &&
+                        (workloads[(threadCursor + queueSize - 1) % queueSize].presentId == workloads[threadCursor].presentId);
+                    if (mergeRest) {
+                        const uint32_t cutCount = (uint32_t(threadCursor) + queueSize - uint32_t(lastFrameCursor)) % queueSize;
+                        if (frameLog) {
+                            fprintf(stderr, "MR from=%llu cut=%u rest=%u\n", (unsigned long long)(workloads[lastFrameCursor].workloadId), cutCount, restCount);
+                        }
+
+                        processCursor = lastFrameCursor;
+                        frameWorkloadCount = cutCount + restCount;
+                    }
+                    else {
+                        processCursor = threadCursor;
+                        frameBeforeCursor = lastFrameCursor;
+                        lastFrameCursor = threadCursor;
+                    }
+
+                    lastFrameDrawnEnd = (frameEnd == GameFrameEnd::Drawn);
+                    keepFrameBefore = lastFrameDrawnEnd;
+                    threadCursor = (threadCursor + restCount) % queueSize;
+#               else
                     processCursor = threadCursor;
                     threadCursor = (threadCursor + frameWorkloadCount) % workloads.size();
+#               endif
                 }
             }
 
             if (processCursor >= 0) {
+#           if RT64_GAME_FRAME_WORKLOADS
+                // A frame drawn again with its rest takes the frame's place: its ticks as they were before it.
+                if (mergeRest) {
+                    logicalTicks = lastFrameLogicalTicks;
+                    displayTicks = lastFrameDisplayTicks;
+                    frameReduction = lastFrameReduction;
+                }
+                else {
+                    lastFrameLogicalTicks = logicalTicks;
+                    lastFrameDisplayTicks = displayTicks;
+                    lastFrameReduction = frameReduction;
+                }
+#           endif
+
                 // The game waits for the prebuilt shaders (RasterShaderCache::startPrebuild()) here, past its first frame.
                 // The present queue counts the waits, to leave the burst of presents after one out of its pacing.
                 if (ext.rasterShaderCache->waitForPrebuild()) {
@@ -1387,7 +1446,13 @@ namespace RT64 {
                 threadConfigurationUpdate(lastWorkload.viFbSize, lastWorkload.viPixelAspect, workloadConfig);
 
                 // FIXME: This is a very hacky way to find out if we need to advance the frame if the workload was paused for the first time.
-                if (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor))) {
+                // A frame drawn again with its rest (mergeRest) takes the frame's place, against the frame before it.
+#           if RT64_GAME_FRAME_WORKLOADS
+                const bool advanceFrame = !mergeRest;
+#           else
+                const bool advanceFrame = true;
+#           endif
+                if (advanceFrame && (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor)))) {
                     prevFrameIndex = curFrameIndex;
                     curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
                 }
@@ -1815,8 +1880,10 @@ namespace RT64 {
                 if (!workload.paused) {
 #               if RT64_GAME_FRAME_WORKLOADS
                     {
+                        // A frame that ended once drawn may be drawn again with its rest (mergeRest), against the frame
+                        // before it: the writer is kept short of that one's first workload too.
                         std::scoped_lock<std::mutex> cursorLock(cursorMutex);
-                        barrierCursor = processCursor;
+                        barrierCursor = (keepFrameBefore && (frameBeforeCursor >= 0)) ? frameBeforeCursor : processCursor;
                     }
 
                     cursorCondition.notify_all();
