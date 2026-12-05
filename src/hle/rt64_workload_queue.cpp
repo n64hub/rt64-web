@@ -1412,6 +1412,12 @@ namespace RT64 {
             }
 
             if (processCursor >= 0) {
+                // The game waits for the prebuilt shaders (RasterShaderCache::startPrebuild()) here, past its first frame.
+                // The present queue counts the waits, to leave the burst of presents after one out of its pacing.
+                if (ext.rasterShaderCache->waitForPrebuild()) {
+                    ext.sharedResources->prebuildWaits++;
+                }
+
 #           if RT64_GAME_FRAME_WORKLOADS
                 // A frame drawn again with its rest takes the frame's place: its ticks as they were before it.
                 if (mergeRest) {
@@ -1424,13 +1430,11 @@ namespace RT64 {
                     lastFrameDisplayTicks = displayTicks;
                     lastFrameReduction = frameReduction;
                 }
+                // A frame drawn again with its rest (mergeRest) takes the frame's place, against the frame before it.
+                const bool advanceFrame = !mergeRest;
+#           else
+                const bool advanceFrame = true;
 #           endif
-
-                // The game waits for the prebuilt shaders (RasterShaderCache::startPrebuild()) here, past its first frame.
-                // The present queue counts the waits, to leave the burst of presents after one out of its pacing.
-                if (ext.rasterShaderCache->waitForPrebuild()) {
-                    ext.sharedResources->prebuildWaits++;
-                }
 
                 std::unique_lock<std::mutex> threadLock(threadMutex);
                 Workload &workload = workloads[processCursor];
@@ -1446,15 +1450,11 @@ namespace RT64 {
                 threadConfigurationUpdate(lastWorkload.viFbSize, lastWorkload.viPixelAspect, workloadConfig);
 
                 // FIXME: This is a very hacky way to find out if we need to advance the frame if the workload was paused for the first time.
-                // A frame drawn again with its rest (mergeRest) takes the frame's place, against the frame before it.
-#           if RT64_GAME_FRAME_WORKLOADS
-                const bool advanceFrame = !mergeRest;
-#           else
-                const bool advanceFrame = true;
-#           endif
-                if (advanceFrame && (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor)))) {
-                    prevFrameIndex = curFrameIndex;
-                    curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
+                if (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor))) {
+                    if (advanceFrame) {
+                        prevFrameIndex = curFrameIndex;
+                        curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
+                    }
                 }
 
                 GameFrame &curFrame = gameFrames[curFrameIndex];
