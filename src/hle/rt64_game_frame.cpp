@@ -1166,15 +1166,25 @@ namespace RT64 {
         // The same texels at its corners, within a texel each way: the least and most texcoord over its vertices
         // (cornerTexcoords). Or, with either, the same at one of the two each way: the same glyph of a font page, a pixel
         // wider or narrower as the game rounds where it lands or cut at one edge, where another glyph of the page
-        // differs at both.
-        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either) {
+        // differs at both. With atScale, within a texel, or within what a pixel of one rect and a pixel of the other
+        // span at their scales, if more: a rect drawn from the start of its texture at a scale that fits the texture to
+        // it is narrower or wider than that fit by less than a pixel, as the game rounds both of its edges to whole
+        // pixels, so its far corner is less than a pixel's texels off the texture's end, either way, in each frame. A
+        // rect drawn smaller than its texture spans more than a texel in a pixel.
+        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false) {
             float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
             cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs);
             cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs);
             for (uint32_t axis = 0; axis < 2; axis++) {
                 const float aMin = aMins[axis], aMax = aMaxs[axis], bMin = bMins[axis], bMax = bMaxs[axis];
-                const bool sameMin = (fabsf(aMin - bMin) <= 1.0f);
-                const bool sameMax = (fabsf(aMax - bMax) <= 1.0f);
+                float within = 1.0f;
+                if (atScale) {
+                    const int32_t aStep = abs(int32_t((axis == 0) ? a.call->rectDsdx : a.call->rectDtdy));
+                    const int32_t bStep = abs(int32_t((axis == 0) ? b.call->rectDsdx : b.call->rectDtdy));
+                    within = std::max(within, (aStep + bStep) / 1024.0f);
+                }
+                const bool sameMin = (fabsf(aMin - bMin) <= within);
+                const bool sameMax = (fabsf(aMax - bMax) <= within);
                 if (either ? (!sameMin && !sameMax) : (!sameMin || !sameMax)) {
                     return false;
                 }
@@ -1850,6 +1860,12 @@ namespace RT64 {
             }
         }
 
+        // At another scale: the same tiles, moved less than its longer side, the same texels at its corners at its
+        // scale (sameCorners). Mario Party 3's Story Mode setup flies its clouds in and out, each puff a sprite drawn at
+        // a little over half its texture's size and zoomed a little every game frame, and a puff a pixel narrower as
+        // its edges rounded (35 pixels at 1.86 texels a pixel, then 34 at 1.85) ended 2 texels from where it ended
+        // before, more than the texel the corners were held to: those puffs went unpaired, and the frames between drew
+        // them where the game put them while Lakitu and the rest of the clouds slid, sky opening between them.
         thread_local std::vector<bool> curScaled;
         curScaled.assign(curRects.size(), false);
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
@@ -1863,7 +1879,7 @@ namespace RT64 {
                 const DrawCall &prevCall = *prevRects[j].call;
                 const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
                 if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !movedLess(curCall, prevCall) ||
-                    !sameTiles(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], false))
+                    !sameTiles(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], false, true))
                 {
                     continue;
                 }
