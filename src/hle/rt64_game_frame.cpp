@@ -1118,21 +1118,61 @@ namespace RT64 {
                 (follows(a.gameRect.uly, a.gameRect.lry, b.gameRect.uly, b.gameRect.lry) || cutAt(ra, rb, true));
         };
 
-        // The same texels at its corners, within a texel each way: the least and most texcoord over its vertices. Or,
-        // with either, the same at one of the two each way: the same glyph of a font page, a pixel wider or narrower as
-        // the game rounds where it lands or cut at one edge, where another glyph of the page differs at both.
-        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either) {
-            const float *aTc = &curData.triTcFloats[a.rawVertex * 2];
-            const float *bTc = &prevData.triTcFloats[b.rawVertex * 2];
+        // The least and most texcoord over a rect's vertices, each way. With RT64_SUBPIXEL_TEXRECTS, a texrect that steps
+        // a texture in 1 or 2 cycle mode has texcoords spanning its own size from its top (RDP::drawRect), so a rect
+        // whose top or bottom is inside a pixel has corners a fraction of a texel row off the ones it had on the whole
+        // pixels it rounds out to, with a row added for a top inside a pixel. Those are what the texel tolerance below
+        // was judged by, so they are what it compares: the texcoords such a rect had there, from its tile's start. With
+        // its own, a strip of Mario Party 3's 2D brick wall, re-cut into strips of other heights every game frame as the
+        // wall zooms out in Bobbing Bow-loons' intro, missed a strip it had paired by a few hundredths of a texel (16.03
+        // against 15.00, the frame before's top a quarter pixel above the screen: 16.00 with the row added), and the
+        // frames between drew that strip where the game put it while the strips beside it slid, a tear across the wall.
+        auto cornerTexcoords = [](const DrawCall &call, const float *tc, float tcMin[2], float tcMax[2]) {
             for (uint32_t axis = 0; axis < 2; axis++) {
-                float aMin = aTc[axis], aMax = aTc[axis], bMin = bTc[axis], bMax = bTc[axis];
+                tcMin[axis] = tcMax[axis] = tc[axis];
                 for (uint32_t v = 1; v < 6; v++) {
-                    aMin = std::min(aMin, aTc[v * 2 + axis]);
-                    aMax = std::max(aMax, aTc[v * 2 + axis]);
-                    bMin = std::min(bMin, bTc[v * 2 + axis]);
-                    bMax = std::max(bMax, bTc[v * 2 + axis]);
+                    tcMin[axis] = std::min(tcMin[axis], tc[v * 2 + axis]);
+                    tcMax[axis] = std::max(tcMax[axis], tc[v * 2 + axis]);
                 }
+            }
 
+#       if RT64_SUBPIXEL_TEXRECTS
+            const uint32_t cycleType = call.otherMode.cycleType();
+            if ((cycleType == G_CYC_FILL) || (cycleType == G_CYC_COPY) || ((call.rectDsdx == 0) && (call.rectDtdy == 0))) {
+                return;
+            }
+
+            // Its first vertex is the tile's start, its fourth the far corner, and a flipped rect's second shares the
+            // first's s (RDP::drawRect).
+            const bool flip = (tc[2] == tc[0]) && (tc[3] != tc[1]);
+            const int32_t uls = int32_t(lroundf(tc[0] * 32.0f));
+            const int32_t ult = int32_t(lroundf(tc[1] * 32.0f));
+            const int32_t rectWidth = call.rect.width(true, true);
+            const int32_t rectHeight = call.rect.height(true, true);
+            const int32_t uvWidth = (flip ? rectHeight : rectWidth) << 2;
+            const int32_t uvHeight = (flip ? rectWidth : rectHeight) << 2;
+            const float vFractionOffset = (call.rect.uly & 0x3) ? (call.rectDtdy >> 5) / 32.0f : 0.0f;
+            const float u1 = uls / 32.0f;
+            const float v1 = ult / 32.0f + vFractionOffset;
+            const float u2 = (((uls << 7) + call.rectDsdx * uvWidth) >> 7) / 32.0f;
+            const float v2 = (((ult << 7) + call.rectDtdy * uvHeight) >> 7) / 32.0f + vFractionOffset;
+            tcMin[0] = std::min(u1, u2);
+            tcMax[0] = std::max(u1, u2);
+            tcMin[1] = std::min(v1, v2);
+            tcMax[1] = std::max(v1, v2);
+#       endif
+        };
+
+        // The same texels at its corners, within a texel each way: the least and most texcoord over its vertices
+        // (cornerTexcoords). Or, with either, the same at one of the two each way: the same glyph of a font page, a pixel
+        // wider or narrower as the game rounds where it lands or cut at one edge, where another glyph of the page
+        // differs at both.
+        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either) {
+            float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
+            cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs);
+            cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs);
+            for (uint32_t axis = 0; axis < 2; axis++) {
+                const float aMin = aMins[axis], aMax = aMaxs[axis], bMin = bMins[axis], bMax = bMaxs[axis];
                 const bool sameMin = (fabsf(aMin - bMin) <= 1.0f);
                 const bool sameMax = (fabsf(aMax - bMax) <= 1.0f);
                 if (either ? (!sameMin && !sameMax) : (!sameMin || !sameMax)) {
