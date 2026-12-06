@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <algorithm>
+#include <cstring>
 
 #include "xxHash/xxh3.h"
 
@@ -1098,6 +1099,60 @@ namespace RT64 {
 
             it++;
         }
+    }
+
+    void FramebufferManager::keepDrawnRAM(const uint8_t *RDRAM) {
+        for (auto &it : framebuffers) {
+            Framebuffer &fb = it.second;
+            if ((fb.maxHeight > 0) && (fb.RAMBytes > 0)) {
+                fb.drawnRAM.assign(&RDRAM[fb.addressStart], &RDRAM[fb.addressStart] + fb.RAMBytes);
+            }
+        }
+    }
+
+    void FramebufferManager::forgetDrawnRAM() {
+        for (auto &it : framebuffers) {
+            if (!it.second.drawnRAM.empty()) {
+                it.second.drawnRAM = std::vector<uint8_t>();
+                it.second.cpuChangedBytes = 0;
+            }
+        }
+    }
+
+    bool FramebufferManager::checkCPUWrites(const uint8_t *RDRAM, std::vector<uint32_t> &fbDiscards) {
+        // The same fraction of a framebuffer's bytes uploadRAM() drops it at.
+        const uint32_t DifferenceFractionNum = 1;
+        const uint32_t DifferenceFractionDiv = 4;
+        bool discarded = false;
+        for (auto &it : framebuffers) {
+            Framebuffer &fb = it.second;
+            const size_t byteCount = fb.drawnRAM.size();
+            if (byteCount == 0) {
+                continue;
+            }
+
+            const uint8_t *fbRAM = &RDRAM[fb.addressStart];
+            uint8_t *drawnRAM = fb.drawnRAM.data();
+            if (memcmp(fbRAM, drawnRAM, byteCount) == 0) {
+                continue;
+            }
+
+            uint32_t differentBytes = 0;
+            for (size_t i = 0; i < byteCount; i++) {
+                differentBytes += (fbRAM[i] != drawnRAM[i]) ? 1 : 0;
+            }
+
+            fb.cpuChangedBytes += differentBytes;
+            if (fb.cpuChangedBytes >= ((fb.RAMBytes * DifferenceFractionNum) / DifferenceFractionDiv)) {
+                fbDiscards.emplace_back(fb.addressStart);
+                discarded = true;
+            }
+            else {
+                memcpy(drawnRAM, fbRAM, byteCount);
+            }
+        }
+
+        return discarded;
     }
 
     void FramebufferManager::changeRAM(Framebuffer *changedFb, uint32_t addressStart, uint32_t addressEnd) {

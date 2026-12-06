@@ -56,6 +56,10 @@ namespace RT64 {
         uint64_t RAMHash;
         // Whether RAMHash is of what render to RAM wrote (hashTracking(), a late copy that landed), not of what the CPU did.
         bool RAMHashCopied;
+        // Without render to RAM, what RDRAM held of the framebuffer when the last display list that drew into it ended, and
+        // how many of its bytes the CPU has changed since a draw last covered it (FramebufferManager::checkCPUWrites()).
+        std::vector<uint8_t> drawnRAM;
+        uint32_t cpuChangedBytes;
         std::array<uint32_t, 4> ditherPatterns;
         TileCopyCache tileCopyCache;
         bool widthChanged;

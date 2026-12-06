@@ -680,6 +680,7 @@ namespace RT64 {
             uint64_t writeTimestamp = framebufferManager.nextWriteTimestamp();
             colorFb->RAMBytes = std::max(colorFb->RAMBytes, colorFbBytes);
             colorFb->modifiedBytes = std::max(int32_t(colorFb->modifiedBytes - colorFbBytes), 0);
+            colorFb->cpuChangedBytes = std::max(int32_t(colorFb->cpuChangedBytes - colorFbBytes), 0);
             colorFb->lastWriteFmt = colorImg.fmt;
             colorFb->lastWriteTimestamp = writeTimestamp;
             framebufferManager.changeRAM(colorFb, colorFb->addressStart, colorFb->addressStart + colorFbBytes);
@@ -689,6 +690,7 @@ namespace RT64 {
                 uint32_t depthFbBytes = depthFb->imageRowBytes(depthWriteWidth) * depthFb->height;
                 depthFb->RAMBytes = std::max(depthFb->RAMBytes, depthFbBytes);
                 depthFb->modifiedBytes = std::max(int32_t(depthFb->modifiedBytes - depthFbBytes), 0);
+                depthFb->cpuChangedBytes = std::max(int32_t(depthFb->cpuChangedBytes - depthFbBytes), 0);
                 depthFb->lastWriteFmt = G_IM_FMT_DEPTH;
                 depthFb->lastWriteTimestamp = writeTimestamp;
                 framebufferManager.changeRAM(depthFb, depthFb->addressStart, depthFb->addressStart + depthFbBytes);
@@ -722,6 +724,9 @@ namespace RT64 {
         landRAMCopies(true);
 
         if (!rdramCheckPending) {
+#       if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
+            checkCPUWrites();
+#       endif
             return;
         }
         
@@ -746,6 +751,26 @@ namespace RT64 {
         }
 
         rdramCheckPending = false;
+    }
+
+    void State::checkCPUWrites() {
+        // Without render to RAM, nothing RT64 draws reaches RDRAM, and nothing checked whether the CPU had written over a
+        // framebuffer since: RT64 kept every framebuffer a game ever drew into, and a texture the game loaded from the
+        // RAM of one was taken from what RT64 last drew there. A game that draws into a framebuffer in its heap once and
+        // later fills that memory with other data was drawn with the old framebuffer instead of its textures: Mario Party
+        // draws a 320 by 240 framebuffer in its heap as it starts, and after about 40 minutes of a board the minigame
+        // preview of its rules screen, a picture the game decodes into the heap, landed in that memory and was drawn
+        // black, or only its top rows. So, as render to RAM does at the start of a list (uploadRAM()), a framebuffer is
+        // dropped once the CPU has changed a quarter of its bytes since a list last drew into it: what RDRAM held of it
+        // when that list ended (FramebufferManager::keepDrawnRAM()) is compared with what it holds when the next list
+        // starts. The CPU's changes aren't put over RT64's picture as render to RAM does, since the RAM they would be
+        // compared with never held that picture: a framebuffer the CPU changed less of is used as it was drawn.
+        if (framebufferManager.checkCPUWrites(RDRAM, drawFbDiscards)) {
+            framebufferManager.performDiscards(drawFbDiscards);
+#       if RT64_FREE_DISCARDED_TARGETS
+            renderTargetManager.discard(drawFbDiscards, workloadCounter);
+#       endif
+        }
     }
 
     void State::fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor) {
@@ -2030,6 +2055,12 @@ namespace RT64 {
             // Without render to RAM nothing of RDRAM is read for the list once its tiles are loaded: what is left is
             // RT64's own uploads, the wait for the GPU to take them, and the workload's submission. So, as with the late
             // copy above, if the list ends here the game is told the RDP is done now and goes on meanwhile.
+            // What RDRAM holds of the framebuffers the list drew, which the next list's start compares with
+            // (checkCPUWrites()). Before the game is told the RDP is done, so nothing the CPU writes after is taken in.
+#       if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
+            framebufferManager.keepDrawnRAM(RDRAM);
+#       endif
+
             if (listEndsAfterFullSync && (ext.app->core.rdpDone != nullptr)) {
                 ext.app->core.rdpDone();
             }
@@ -2068,6 +2099,9 @@ namespace RT64 {
             if (!rdpToldDone) {
                 framebufferManager.hashTracking(RDRAM);
             }
+
+            // Render to RAM checks the CPU's writes itself (checkRDRAM()).
+            framebufferManager.forgetDrawnRAM();
 
             advanceFramebufferRenderer();
 

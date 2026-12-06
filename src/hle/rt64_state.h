@@ -204,6 +204,7 @@ namespace RT64 {
         void flush();
         void submitFramebufferPair(FramebufferPair::FlushReason flushReason);
         void checkRDRAM();
+        void checkCPUWrites();
         void addPendingRAMCopy(Framebuffer *fb, uint32_t rowWidth, uint32_t rowStart, uint32_t rowEnd);
         void keepPendingRAMImage(Framebuffer *fb, uint32_t rowWidth, uint32_t rowEnd);
         const uint8_t *keptRAM(uint32_t address, uint32_t byteCount) const;

@@ -39,6 +39,7 @@ namespace RT64 {
         RAMBytes = 0;
         RAMHash = 0;
         RAMHashCopied = false;
+        cpuChangedBytes = 0;
         ditherPatterns.fill(0);
         lastWriteType = Type::None;
         lastWriteFmt = 0;
