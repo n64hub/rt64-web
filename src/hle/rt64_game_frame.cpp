@@ -3,6 +3,8 @@
 //
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cfloat>
 #include <limits>
 
@@ -1302,11 +1304,21 @@ namespace RT64 {
             curOwn[c] = ((c < head) && (c != p)) ? prevRects.size() : p;
         }
 
-        // Two moves alike, of rects of a's size: within 3/8 of its longer side each way together, or a quarter of the
-        // move, where a view turning in perspective moves what is nearer the screen's edge farther.
+        thread_local std::vector<size_t> prevOwner;
+        prevOwner.assign(prevRects.size(), curRects.size());
+        for (size_t r = 0; r < curRects.size(); r++) {
+            if (curOwn[r] < prevRects.size()) {
+                prevOwner[curOwn[r]] = r;
+            }
+        }
+
+        // Two moves alike, of rects of a's size: within 3/8 of its longer side each way together, or a third of the
+        // move, where a view turning in perspective moves what is nearer the screen's edge farther: Mario Party 2's tree
+        // room, turning, moved an apple at the window's right edge 58 pixels and 12 down, and the nearest one paired 42
+        // and 10, 64 pixels in from it.
         auto movesAlike = [](const DrawCall &a, int32_t dx, int32_t dy, int32_t nx, int32_t ny) {
             const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
-            const int32_t alikeBy = std::max(std::max(side * 3 / 8, (abs(dx) + abs(dy)) / 4), 8);
+            const int32_t alikeBy = std::max(std::max(side * 3 / 8, (abs(dx) + abs(dy)) / 3), 8);
             return (abs(nx - dx) + abs(ny - dy)) <= alikeBy;
         };
 
@@ -1623,15 +1635,43 @@ namespace RT64 {
         // beside it for up to 8 of the column's puffs a game frame, left unpaired (the stray in a run, below) and drawn
         // where the game put it as the rest glided, so the column's puffs flickered at the game's rate: 430 of 1921
         // in the game frames where the column moved 2 pixels or more (a camera cut's, which interpolates nothing, left
-        // out). With the move its look-alikes share, 17 of 733 there. Sprites that moved farther than their side have
-        // no such move (movedLess) and pair below, as before, and so does dust of the same texture elsewhere on the
-        // screen, moved otherwise.
+        // out). With the move its look-alikes share, 17 of 733 there. Dust of the same texture elsewhere on the screen,
+        // moved otherwise, pairs below, as before.
+        // Where no near move is shared, sprites that moved farther than their side share a far one (fartherMove): the
+        // move that takes the most of them onto a look-alike within a quarter of it, when it takes three or more, twice
+        // as many as the best near move at least (a group packed closer than its moves are long lies on look-alikes of
+        // the frame before at many moves, and those take a few more than the near move at most where the group moved
+        // less than its side), and three quarters of the fewer of the two frames' rects of the group at least, or more
+        // than half of them where the move is within the group's longer side, each way, of the move of its mean (each
+        // frame's rects' average place, withMean): as a view turns, the rects at the screen's edge come and go and move
+        // farther than the rest, and a move that lies the group on look-alikes by chance is far from where it went. Each pairs
+        // only with its own where it has one, and only with a look-alike of the same texels at its corners. After either
+        // move, a rect left that moved farther than its side pairs by the move of the paired rect nearest it (movesAlike).
+        // Mario Party 2's tree room draws a tree's apples as 21 sprites 24 pixels by 26, packed closer than they move as
+        // the view turns from one tree to the next, 26 to 39 pixels a game frame, and the game draws them in an order of
+        // its own that changes as the view turns: the order (their own) went no further than the third, where another
+        // apple stood within a quarter of the move of where the third had been (nearerLookAlike), and of the rest some
+        // were left unpaired and others paired with an apple beside them. In the game frames the view moved them
+        // farthest, 8 or 9 of the 21 moved in the frames between, some of them the wrong way, and the rest held still and
+        // stepped once a game frame. With the far move they share and out from it, all 21. The next tree's red apples,
+        // 8 to 10 of them as they came in at the screen's edge, took 5 of 8 and 6 of 9 with their far move, and held
+        // still in the frames between: of the 189 groups the room's two turns tried, the mean let 11 more take a far
+        // move, each within 25 pixels of the group's, and turned away 4, each 40 pixels or more from it.
         if (!untextured) {
             thread_local std::vector<size_t> groupCur;
             thread_local std::vector<size_t> groupPrev;
             thread_local std::vector<std::pair<int32_t, int32_t>> groupMoves;
             thread_local std::vector<bool> curGrouped;
             curGrouped.assign(curRects.size(), false);
+
+            // Moved farther than the rect's longer side either way, less than four times it each way and less than half
+            // the scissor (withinHalfScissor), as far as farMove reaches.
+            auto fartherMove = [&](const DrawCall &a, const DrawCall &b) {
+                const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
+                const int32_t dx = abs(a.gameRect.ulx - b.gameRect.ulx);
+                const int32_t dy = abs(a.gameRect.uly - b.gameRect.uly);
+                return !movedLess(a, b) && (dx < (side * 4)) && (dy < (side * 4)) && withinHalfScissor(a, b);
+            };
 
             // How far a rect of this frame, moved back by a move, lands from one of the frame before.
             auto offBy = [&](size_t c, size_t j, int32_t mx, int32_t my) {
@@ -1672,56 +1712,119 @@ namespace RT64 {
                     continue;
                 }
 
-                groupMoves.clear();
-                for (size_t c : groupCur) {
-                    for (size_t j : groupPrev) {
-                        const DrawCall &a = *curRects[c].call;
-                        const DrawCall &b = *prevRects[j].call;
-                        if (movedLess(a, b)) {
-                            groupMoves.emplace_back(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.uly - b.gameRect.uly);
-                        }
-                    }
-                }
-
-                std::sort(groupMoves.begin(), groupMoves.end());
-                groupMoves.erase(std::unique(groupMoves.begin(), groupMoves.end()), groupMoves.end());
+                // The move of the group's rects, near (movedLess, taken within an eighth of the move) or far (fartherMove,
+                // within a quarter), that takes the most of them onto a rect of the frame before with their look.
                 size_t bestTaken = 0;
                 int64_t bestOff = 0;
                 int32_t bestSize = 0, bestX = 0, bestY = 0;
-                for (const std::pair<int32_t, int32_t> &move : groupMoves) {
-                    const int32_t size = abs(move.first) + abs(move.second);
-                    const int32_t takenBy = std::max(4, size / 8);
-                    size_t taken = 0;
-                    int64_t off = 0;
+                auto findShared = [&](bool farther) {
+                    groupMoves.clear();
                     for (size_t c : groupCur) {
-                        int32_t least = INT32_MAX;
                         for (size_t j : groupPrev) {
-                            least = std::min(least, offBy(c, j, move.first, move.second));
-                        }
-
-                        if (least <= takenBy) {
-                            taken++;
-                            off += least;
+                            const DrawCall &a = *curRects[c].call;
+                            const DrawCall &b = *prevRects[j].call;
+                            if (movedLess(a, b) || (farther && fartherMove(a, b))) {
+                                groupMoves.emplace_back(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.uly - b.gameRect.uly);
+                            }
                         }
                     }
 
-                    if ((taken > bestTaken) || ((taken == bestTaken) && ((off < bestOff) || ((off == bestOff) && (size < bestSize))))) {
-                        bestTaken = taken;
-                        bestOff = off;
-                        bestSize = size;
-                        bestX = move.first;
-                        bestY = move.second;
-                    }
-                }
+                    std::sort(groupMoves.begin(), groupMoves.end());
+                    groupMoves.erase(std::unique(groupMoves.begin(), groupMoves.end()), groupMoves.end());
+                    bestTaken = 0;
+                    bestOff = 0;
+                    bestSize = bestX = bestY = 0;
+                    for (const std::pair<int32_t, int32_t> &move : groupMoves) {
+                        const int32_t size = abs(move.first) + abs(move.second);
+                        const int32_t takenBy = std::max(4, size / (farther ? 4 : 8));
+                        size_t taken = 0;
+                        int64_t off = 0;
+                        for (size_t c : groupCur) {
+                            int32_t least = INT32_MAX;
+                            for (size_t j : groupPrev) {
+                                least = std::min(least, offBy(c, j, move.first, move.second));
+                            }
 
+                            if (least <= takenBy) {
+                                taken++;
+                                off += least;
+                            }
+                        }
+
+                        if ((taken > bestTaken) || ((taken == bestTaken) && ((off < bestOff) || ((off == bestOff) && (size < bestSize))))) {
+                            bestTaken = taken;
+                            bestOff = off;
+                            bestSize = size;
+                            bestX = move.first;
+                            bestY = move.second;
+                        }
+                    }
+                };
+
+                // The move within the group's longer side, each way, of the move of its mean.
+                auto withMean = [&]() {
+                    int64_t curX = 0, curY = 0, prevX = 0, prevY = 0;
+                    for (size_t c : groupCur) {
+                        curX += curRects[c].call->gameRect.ulx;
+                        curY += curRects[c].call->gameRect.uly;
+                    }
+
+                    for (size_t j : groupPrev) {
+                        prevX += prevRects[j].call->gameRect.ulx;
+                        prevY += prevRects[j].call->gameRect.uly;
+                    }
+
+                    const DrawCall &a = *curRects[groupCur[0]].call;
+                    const int64_t nc = int64_t(groupCur.size());
+                    const int64_t np = int64_t(groupPrev.size());
+                    const int64_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly) * nc * np;
+                    const int64_t offX = int64_t(bestX) * nc * np - (curX * np - prevX * nc);
+                    const int64_t offY = int64_t(bestY) * nc * np - (curY * np - prevY * nc);
+                    return (offX < side) && (-offX < side) && (offY < side) && (-offY < side);
+                };
+
+                findShared(false);
+                bool farther = false, asNear = false;
                 if ((bestTaken < 3) || ((bestTaken * 2) <= groupCur.size())) {
-                    continue;
+                    const size_t nearTaken = bestTaken;
+                    const int32_t nearX = bestX, nearY = bestY;
+                    findShared(true);
+                    farther = true;
+
+                    // The far round's move, where the near round's best is within its reach, is the same move taken
+                    // wider: a view turning in perspective moves a tree's apples a few pixels apart, so an eighth of the
+                    // move took half of them and a quarter takes nearly all. Mario Party 2's tree room turned its right
+                    // tree with nine of ten apples taken that way, and refused for the near round's five, paired the
+                    // apples with their neighbours (the nearest look-alike, below) and shook them on their leaves.
+                    asNear = (nearTaken > 0) && ((abs(bestX - nearX) + abs(bestY - nearY)) <= std::max(4, bestSize / 4));
+                    const size_t fewer = std::min(groupCur.size(), groupPrev.size());
+                    if ((bestTaken < 3) || ((bestTaken < (nearTaken * 2)) && !asNear) || (((bestTaken * 4) < (fewer * 3)) && (((bestTaken * 2) <= fewer) || !withMean()))) {
+                        continue;
+                    }
                 }
 
-                const int32_t ownBy = std::max(4, bestSize / 8);
+                // A far move pairs a rect only with its own where it has one, and with a look-alike of the same texels at
+                // its corners that it moved farther than its side from (fartherMove). The near move taken wider (asNear)
+                // pairs past the own too, as the near round does: an apple coming into the tree room's view is drawn
+                // among the rest, every one after it takes the own of the one before it in the order, and held to those,
+                // thirteen apples of the left tree went unpaired at once. Nor does an own hold that neither stayed
+                // (movedLess) nor moved with the group (within pairBy of its move): the same shift in the order, on a
+                // move of the view the near round doesn't share.
+                auto ownHolds = [&](size_t c) {
+                    const size_t own = curOwn[c];
+                    return (own < prevRects.size()) && !asNear &&
+                        (movedLess(*curRects[c].call, *prevRects[own].call) || (offBy(c, own, bestX, bestY) <= std::max(8, bestSize / 4)));
+                };
+
+                auto mayPair = [&](size_t c, size_t j) {
+                    return !farther || ((!ownHolds(c) || (curOwn[c] == j)) && (fartherMove(*curRects[c].call, *prevRects[j].call) || movedLess(*curRects[c].call, *prevRects[j].call)) &&
+                        sameCorners(curRects[c], prevRects[j], false));
+                };
+
+                const int32_t ownBy = std::max(4, bestSize / (farther ? 4 : 8));
                 for (size_t c : groupCur) {
                     const size_t own = curOwn[c];
-                    if ((own < prevRects.size()) && !prevUsed[own] && sameTextures(*curRects[c].call, *prevRects[own].call) && (offBy(c, own, bestX, bestY) <= ownBy)) {
+                    if ((own < prevRects.size()) && !prevUsed[own] && sameTextures(*curRects[c].call, *prevRects[own].call) && (offBy(c, own, bestX, bestY) <= ownBy) && mayPair(c, own)) {
                         curFound[c] = own;
                         prevUsed[own] = true;
                     }
@@ -1737,7 +1840,7 @@ namespace RT64 {
                         }
 
                         for (size_t j : groupPrev) {
-                            const int32_t off = prevUsed[j] ? INT32_MAX : offBy(c, j, bestX, bestY);
+                            const int32_t off = (prevUsed[j] || !mayPair(c, j)) ? INT32_MAX : offBy(c, j, bestX, bestY);
                             if (off < least) {
                                 least = off;
                                 leastC = c;
@@ -1752,6 +1855,58 @@ namespace RT64 {
 
                     curFound[leastC] = leastJ;
                     prevUsed[leastJ] = true;
+                }
+
+                // Out from the move they share, a rect left that moved farther than its side pairs by the move of the
+                // paired rect of its group nearest it on the screen: with the look-alike, of the same texels at its
+                // corners, that it moved from alike with that one (movesAlike), the most alike first, a rect at a time
+                // until none pairs. A view turning in perspective moves what is nearer the screen's edge farther.
+                bool grew = true;
+                while (grew) {
+                    grew = false;
+                    for (size_t c : groupCur) {
+                        if (curFound[c] < prevRects.size()) {
+                            continue;
+                        }
+
+                        const DrawCall &a = *curRects[c].call;
+                        int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+                        for (size_t k : groupCur) {
+                            if (curFound[k] >= prevRects.size()) {
+                                continue;
+                            }
+
+                            const DrawCall &n = *curRects[k].call;
+                            const DrawCall &m = *prevRects[curFound[k]].call;
+                            const int32_t distance = abs(n.gameRect.ulx - a.gameRect.ulx) + abs(n.gameRect.uly - a.gameRect.uly);
+                            if (distance < nearest) {
+                                nearest = distance;
+                                nearX = n.gameRect.ulx - m.gameRect.ulx;
+                                nearY = n.gameRect.uly - m.gameRect.uly;
+                            }
+                        }
+
+                        int32_t least = INT32_MAX;
+                        size_t leastJ = prevRects.size();
+                        for (size_t j : groupPrev) {
+                            const DrawCall &b = *prevRects[j].call;
+                            const int32_t dx = a.gameRect.ulx - b.gameRect.ulx;
+                            const int32_t dy = a.gameRect.uly - b.gameRect.uly;
+                            const int32_t off = abs(dx - nearX) + abs(dy - nearY);
+                            if ((nearest < INT32_MAX) && !prevUsed[j] && (!ownHolds(c) || (curOwn[c] == j)) && (off < least) && (fartherMove(a, b) || movedLess(a, b)) && movesAlike(a, dx, dy, nearX, nearY) &&
+                                sameCorners(curRects[c], prevRects[j], false))
+                            {
+                                least = off;
+                                leastJ = j;
+                            }
+                        }
+
+                        if (leastJ < prevRects.size()) {
+                            curFound[c] = leastJ;
+                            prevUsed[leastJ] = true;
+                            grew = true;
+                        }
+                    }
                 }
             }
         }
@@ -1786,10 +1941,14 @@ namespace RT64 {
                 continue;
             }
 
+            // The nearest look-alike, but not one that is another rect's own (drawn in its place in the order): that
+            // rect moved farther than it, and a cut pass below pairs it. Mario Party 2's tree room turning drew an apple
+            // new at the window's top beside one cut there, took the cut one's own for the new one, and shook the cut
+            // one on its leaves.
             int32_t nearest = INT32_MAX;
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
-                if (prevUsed[j] || !movedLess(curCall, prevCall) || !sameTextures(curCall, prevCall)) {
+                if (prevUsed[j] || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || !movedLess(curCall, prevCall) || !sameTextures(curCall, prevCall)) {
                     continue;
                 }
 
@@ -1832,17 +1991,57 @@ namespace RT64 {
             }
         }
 
+        // Where the paired look-alike nearest it on the screen moved farther than its side, as a view turning fast moves
+        // them, a rect moved from j alike with that one (movesAlike), by the edge each way that moved nearer its move: the
+        // other edge of a rect cut there moved by the cut too. Mario Party 2's tree room, turning, paired an apple cut at
+        // the window's top with its own in draw order, 11 pixels left, as the apples beside it moved 46 right.
+        auto edgeAlike = [&](size_t r, size_t j) {
+            const DrawCall &a = *curRects[r].call;
+            const DrawCall &b = *prevRects[j].call;
+            int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+            for (size_t n = 0; n < curRects.size(); n++) {
+                if ((n == r) || (curFound[n] >= prevRects.size())) {
+                    continue;
+                }
+
+                const DrawCall &c = *curRects[n].call;
+                const DrawCall &d = *prevRects[curFound[n]].call;
+                const int32_t distance = abs(c.gameRect.ulx - a.gameRect.ulx) + abs(c.gameRect.uly - a.gameRect.uly);
+                if ((distance < nearest) && sameLook(c, a)) {
+                    nearest = distance;
+                    nearX = c.gameRect.ulx - d.gameRect.ulx;
+                    nearY = c.gameRect.uly - d.gameRect.uly;
+                }
+            }
+
+            const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
+            if ((nearest == INT32_MAX) || ((abs(nearX) + abs(nearY)) <= side)) {
+                return true;
+            }
+
+            auto nearer = [](int32_t ulMove, int32_t lrMove, int32_t move) {
+                return (abs(ulMove - move) <= abs(lrMove - move)) ? ulMove : lrMove;
+            };
+
+            const int32_t dx = nearer(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.lrx - b.gameRect.lrx, nearX);
+            const int32_t dy = nearer(a.gameRect.uly - b.gameRect.uly, a.gameRect.lry - b.gameRect.lry, nearY);
+            return movesAlike(a, dx, dy, nearX, nearY);
+        };
+
+        // A look-alike of another size whose edges follow it (edgesFollow) and moved alike (edgeAlike), but not another
+        // rect's own (above), and its own where that moved alike.
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
             }
 
             const DrawCall &curCall = *curRects[r].call;
+            const bool ownAlike = (curOwn[r] < prevRects.size()) && edgeAlike(r, curOwn[r]);
             int32_t nearest = INT32_MAX;
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
-                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
-                    !edgesFollow(curRects[r], prevRects[j]))
+                if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
+                    sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) || !edgesFollow(curRects[r], prevRects[j]))
                 {
                     continue;
                 }
@@ -1851,6 +2050,65 @@ namespace RT64 {
                     abs(prevCall.gameRect.lrx - curCall.gameRect.lrx) + abs(prevCall.gameRect.lry - curCall.gameRect.lry);
                 if (distance < nearest) {
                     nearest = distance;
+                    curFound[r] = j;
+                }
+            }
+
+            if (curFound[r] < prevRects.size()) {
+                prevUsed[curFound[r]] = true;
+            }
+        }
+
+        // A rect left of a size its look-alike before it was not, cut at an edge of the screen as the view moves it out
+        // or in, pairs by the move of the paired rect of its look nearest it on the screen: with the look-alike, the
+        // same texels at a corner each way, that it moved from alike with that one at an edge each way (movesAlike), the
+        // most alike. Sprites of a view turning fast move farther than their side, past what edgesFollow takes, and one
+        // cut where the screen ends, left unpaired, is drawn where the game put it while the rest slide.
+        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
+            if ((curFound[r] < prevRects.size()) || curInRow[r]) {
+                continue;
+            }
+
+            const DrawCall &curCall = *curRects[r].call;
+            int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+            for (size_t k = 0; k < curRects.size(); k++) {
+                if ((k == r) || (curFound[k] >= prevRects.size())) {
+                    continue;
+                }
+
+                const DrawCall &n = *curRects[k].call;
+                const DrawCall &m = *prevRects[curFound[k]].call;
+                const int32_t distance = abs(n.gameRect.ulx - curCall.gameRect.ulx) + abs(n.gameRect.uly - curCall.gameRect.uly);
+                if ((distance < nearest) && sameTextures(n, m) && sameLook(n, curCall)) {
+                    nearest = distance;
+                    nearX = n.gameRect.ulx - m.gameRect.ulx;
+                    nearY = n.gameRect.uly - m.gameRect.uly;
+                }
+            }
+
+            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly);
+            if ((nearest == INT32_MAX) || (abs(nearX) >= (side * 4)) || (abs(nearY) >= (side * 4))) {
+                continue;
+            }
+
+            const int32_t alikeBy = std::max(std::max(side * 3 / 8, (abs(nearX) + abs(nearY)) / 4), 8);
+            int32_t least = INT32_MAX;
+            for (size_t j = 0; j < prevRects.size(); j++) {
+                const DrawCall &prevCall = *prevRects[j].call;
+                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
+                    !withinHalfScissor(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], true))
+                {
+                    continue;
+                }
+
+                const int32_t offX = std::min(abs(curCall.gameRect.ulx - prevCall.gameRect.ulx - nearX), abs(curCall.gameRect.lrx - prevCall.gameRect.lrx - nearX));
+                const int32_t offY = std::min(abs(curCall.gameRect.uly - prevCall.gameRect.uly - nearY), abs(curCall.gameRect.lry - prevCall.gameRect.lry - nearY));
+
+                // Its own, drawn in its place in the order, may move alike within half the nearest one's move: the
+                // nearest of its look can be on another tree, nearer or farther, that the view turns slower or faster.
+                const int32_t bar = (j == curOwn[r]) ? std::max(alikeBy, (abs(nearX) + abs(nearY)) / 2) : alikeBy;
+                if (((offX + offY) <= bar) && ((offX + offY) < least)) {
+                    least = offX + offY;
                     curFound[r] = j;
                 }
             }
@@ -2001,10 +2259,42 @@ namespace RT64 {
                         }
                     }
 
+                    // A stray stays paired that moved within a quarter of the move of the paired rect of its size and
+                    // scale nearest it on the screen (two pixels at least), of the run or not, but no stray of it. A run
+                    // here can be three rects drawn one after another far apart on the screen: Mario Party 2's tree room,
+                    // turning, draws three apples of its right tree so, moving 16, 27 and 40 pixels a game frame in
+                    // perspective, and the one moving 16 right and 4 down is 3 and 1 off the 19 and 5 of the apple nearest
+                    // it on the screen. A puff that slid 8 pixels or more along a column of puffs that drift a pixel is
+                    // farther off the puff beside it, and stays unpaired.
+                    auto nearestAlike = [&](size_t r) {
+                        const DrawCall &a = *curRects[r].call;
+                        int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+                        for (size_t c = 0; c < curRects.size(); c++) {
+                            const DrawCall &b = *curRects[c].call;
+                            if ((c == r) || (curFound[c] >= prevRects.size()) || !sameSize(a, b) || (a.rectDsdx != b.rectDsdx) || (a.rectDtdy != b.rectDtdy)) {
+                                continue;
+                            }
+
+                            bool stray = false;
+                            for (size_t k = 0; (k < n) && !stray; k++) {
+                                stray = (runPaired[k] == c) && !runAlike[k];
+                            }
+
+                            const int32_t distance = abs(b.gameRect.ulx - a.gameRect.ulx) + abs(b.gameRect.uly - a.gameRect.uly);
+                            if (!stray && (distance < nearest)) {
+                                nearest = distance;
+                                nearX = moveOf(c, false);
+                                nearY = moveOf(c, true);
+                            }
+                        }
+
+                        return (nearest < INT32_MAX) && ((abs(moveOf(r, false) - nearX) + abs(moveOf(r, true) - nearY)) <= std::max(8, (abs(nearX) + abs(nearY)) / 4));
+                    };
+
                     if ((middleAlike * 2) > n) {
                         for (size_t i = 0; i < n; i++) {
                             const size_t r = runPaired[i];
-                            if (!runAlike[i] && !curInRow[r]) {
+                            if (!runAlike[i] && !curInRow[r] && !nearestAlike(r)) {
                                 curFound[r] = prevRects.size();
                             }
                         }
