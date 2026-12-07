@@ -222,7 +222,7 @@ namespace RT64 {
 
         void resetTracking();
         void hashTracking(const uint8_t *RDRAM);
-        void keepDrawnRAM(const uint8_t *RDRAM);
+        void keepDrawnRAM(const uint8_t *RDRAM, uint32_t address);
         void forgetDrawnRAM();
         bool checkCPUWrites(const uint8_t *RDRAM, std::vector<uint32_t> &fbDiscards);
         void changeRAM(Framebuffer *changedFb, uint32_t addressStart, uint32_t addressEnd);

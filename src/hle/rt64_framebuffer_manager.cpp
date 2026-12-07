@@ -1101,12 +1101,10 @@ namespace RT64 {
         }
     }
 
-    void FramebufferManager::keepDrawnRAM(const uint8_t *RDRAM) {
-        for (auto &it : framebuffers) {
-            Framebuffer &fb = it.second;
-            if ((fb.maxHeight > 0) && (fb.RAMBytes > 0)) {
-                fb.drawnRAM.assign(&RDRAM[fb.addressStart], &RDRAM[fb.addressStart] + fb.RAMBytes);
-            }
+    void FramebufferManager::keepDrawnRAM(const uint8_t *RDRAM, uint32_t address) {
+        Framebuffer *fb = find(address);
+        if ((fb != nullptr) && (fb->maxHeight > 0) && (fb->RAMBytes > 0)) {
+            fb->drawnRAM.assign(&RDRAM[fb->addressStart], &RDRAM[fb->addressStart] + fb->RAMBytes);
         }
     }
 

@@ -774,6 +774,13 @@ namespace RT64 {
     }
 
     void State::fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor) {
+#   if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
+        // What RDRAM holds of the framebuffers the pair drew, which the next list's start compares with
+        // (checkCPUWrites()). Kept as the list's tiles are loaded, before the game is told the RDP is done, so nothing
+        // the CPU writes after is taken in. Render to RAM checks the CPU's writes itself and forgets these at the list's end.
+        framebufferManager.keepDrawnRAM(RDRAM, fbPair.colorImage.address);
+        framebufferManager.keepDrawnRAM(RDRAM, fbPair.depthImage.address);
+#   endif
 #   if RT64_INTERPOLATE_RECT_SCROLLS
         // A raw TMEM tile's hash covers all of TMEM, whatever the call samples of it: a rect drawn from a few texels
         // through a tile that wraps at 128 by 128 is hashed with what earlier draws left in TMEM past them, and, through
@@ -2055,12 +2062,6 @@ namespace RT64 {
             // Without render to RAM nothing of RDRAM is read for the list once its tiles are loaded: what is left is
             // RT64's own uploads, the wait for the GPU to take them, and the workload's submission. So, as with the late
             // copy above, if the list ends here the game is told the RDP is done now and goes on meanwhile.
-            // What RDRAM holds of the framebuffers the list drew, which the next list's start compares with
-            // (checkCPUWrites()). Before the game is told the RDP is done, so nothing the CPU writes after is taken in.
-#       if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
-            framebufferManager.keepDrawnRAM(RDRAM);
-#       endif
-
             if (listEndsAfterFullSync && (ext.app->core.rdpDone != nullptr)) {
                 ext.app->core.rdpDone();
             }
