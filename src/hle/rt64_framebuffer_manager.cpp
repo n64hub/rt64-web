@@ -6,7 +6,6 @@
 
 #include <cassert>
 #include <algorithm>
-#include <cstring>
 
 #include "xxHash/xxh3.h"
 
@@ -1131,7 +1130,7 @@ namespace RT64 {
 
             const uint8_t *fbRAM = &RDRAM[fb.addressStart];
             uint8_t *drawnRAM = fb.drawnRAM.data();
-            if (memcmp(fbRAM, drawnRAM, byteCount) == 0) {
+            if (std::equal(fbRAM, fbRAM + byteCount, drawnRAM)) {
                 continue;
             }
 
@@ -1146,7 +1145,7 @@ namespace RT64 {
                 discarded = true;
             }
             else {
-                memcpy(drawnRAM, fbRAM, byteCount);
+                std::copy(fbRAM, fbRAM + byteCount, drawnRAM);
             }
         }
 
