@@ -1463,10 +1463,7 @@ namespace RT64 {
                 }
 
                 // Past the wait for the present before it, so a present after it can wait for it (waitForDrawingFrame()).
-                {
-                    std::scoped_lock<std::mutex> workloadLock(workloadIdMutex);
-                    drawingWorkloadId = lastWorkload.workloadId;
-                }
+                drawingWorkloadId = lastWorkload.workloadId;
 
                 ElapsedTimer workloadTimer;
                 workloadProfiler.start();
