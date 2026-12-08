@@ -126,6 +126,8 @@ namespace RT64 {
         std::mutex cursorMutex;
         std::condition_variable cursorCondition;
         uint64_t workloadId;
+        // The last workload of the frame the workload thread is drawing, from when it starts it (under workloadIdMutex).
+        uint64_t drawingWorkloadId = 0;
         uint64_t lastPresentId;
 #   if RT64_GAME_FRAME_WORKLOADS
         // The last presents the game queued, the workload before each and the framebuffer it shows, and the newest
@@ -248,5 +250,6 @@ namespace RT64 {
         void renderThreadLoop();
         void idleThreadLoop();
         bool isWorkloadDone(uint64_t id);
+        bool waitForDrawingFrame(uint64_t shownWorkloadId, std::chrono::microseconds timeout);
     };
 };

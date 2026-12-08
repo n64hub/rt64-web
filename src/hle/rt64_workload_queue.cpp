@@ -1268,6 +1268,23 @@ namespace RT64 {
         return (id <= workloadId);
     }
 
+    // Waits, for at most timeout, until the frame the workload thread is drawing has its first display frame drawn, if it
+    // is newer than shownWorkloadId and hasn't yet. Whether there was such a frame (PresentQueue::threadPresent()'s
+    // caller says why it waits).
+    bool WorkloadQueue::waitForDrawingFrame(uint64_t shownWorkloadId, std::chrono::microseconds timeout) {
+        std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
+        const uint64_t drawingId = drawingWorkloadId;
+        if ((drawingId <= shownWorkloadId) || (drawingId <= workloadId)) {
+            return false;
+        }
+
+        workloadIdCondition.wait_for(workloadLock, timeout, [&]() {
+            return (workloadId >= drawingId) || !threadsRunning;
+        });
+
+        return true;
+    }
+
     void WorkloadQueue::renderThreadLoop() {
         Thread::setCurrentThreadName("RT64 Workload");
 
@@ -1443,6 +1460,12 @@ namespace RT64 {
 
                 if (!threadsRunning) {
                     continue;
+                }
+
+                // Past the wait for the present before it, so a present after it can wait for it (waitForDrawingFrame()).
+                {
+                    std::scoped_lock<std::mutex> workloadLock(workloadIdMutex);
+                    drawingWorkloadId = lastWorkload.workloadId;
                 }
 
                 ElapsedTimer workloadTimer;

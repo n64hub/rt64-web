@@ -924,6 +924,38 @@ namespace RT64 {
                 {
                     PhaseTimer phaseTimer(this, PhaseWorkload);
                     ext.workloadQueue->waitForWorkloadId(present.drawnWorkloadId);
+
+                    // SkipBuffering shows the newest frame drawn into a framebuffer the VI has shown, as soon as its first
+                    // display frame is drawn: often the one after the VI's, a present early. So the present for the
+                    // VI's own frame can find that frame's display frames all shown, and shows nothing (shownAgain in
+                    // threadPresent()), while the next frame is still being drawn: its display frames are then shown a
+                    // present late, or never, if the frame after it starts first. With interpolation, whose display
+                    // frames fill the time to the next present, the screen held its last one for a game frame: Excitebike
+                    // 64 at 30 game frames a second, 120 Hz and a 4K target, whose frames' first display frames were drawn
+                    // 7-14 ms after they began, near when the next present came, held 40-50 ms several times a race. Such
+                    // a present waits, for at most a game frame, for the first display frame of the frame being drawn.
+                    uint32_t viOriginalRate = 0;
+                    bool skipBuffering = false;
+                    {
+                        std::scoped_lock<std::mutex> configurationLock(ext.sharedResources->configurationMutex);
+                        viOriginalRate = ext.sharedResources->viOriginalRate;
+                        skipBuffering = (ext.sharedResources->enhancementConfig.presentation.mode == EnhancementConfiguration::Presentation::Mode::SkipBuffering);
+                    }
+
+                    if (skipBuffering && (viOriginalRate > 0) && !present.debuggerFramebuffer.view) {
+                        uint64_t shownWorkloadId = 0;
+                        bool allShown = false;
+                        {
+                            std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                            const InterpolatedFrameCounters &frameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
+                            shownWorkloadId = frameCounters.workloadId;
+                            allShown = (frameCounters.count > 1) && frameCounters.shown;
+                        }
+
+                        if (allShown) {
+                            ext.workloadQueue->waitForDrawingFrame(shownWorkloadId, std::chrono::microseconds(1000000 / viOriginalRate));
+                        }
+                    }
                 }
 
                 if (!presentThreadRunning) {
