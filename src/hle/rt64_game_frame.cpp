@@ -1241,10 +1241,17 @@ namespace RT64 {
         // width across the picture against the leaves around them, the background snapping sideways a few times a
         // second. A quarter as far, not just nearer: a line of text drawn twice for its shadow, a pixel apart, has a
         // look-alike of every glyph nearer than the glyph's own as the line slides a few pixels a game frame.
+        // Where the frames drew as many rects, the runs stop the same way at a look-alike one place along in the order,
+        // and only there: a strip left past one end of its row and another came in past the other in the same game
+        // frame, so the count held and every strip of the row took its neighbour's place. Vine With Me drew 216 rects in
+        // both frames as its canopy rows turned over, and every 150-pixel strip of them paired with the one 148 pixels
+        // from it, the canopy sliding most of a strip each frame between. A line of text slid farther than a glyph a
+        // game frame has the same letter one place along only where the letter is doubled.
         auto nearerLookAlike = [&](size_t c, size_t p) {
             const DrawCall &a = *curRects[c].call;
             const DrawCall &b = *prevRects[p].call;
-            if (untextured || (curRects.size() == prevRects.size())) {
+            const bool sameCount = (curRects.size() == prevRects.size());
+            if (untextured) {
                 return false;
             }
 
@@ -1260,14 +1267,14 @@ namespace RT64 {
 
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &o = *prevRects[j].call;
-                if ((j != p) && ((moveOf(a, o) * 4) <= move) && movedLess(a, o) && sameLook(a, o) && sameCorners(curRects[c], prevRects[j], true)) {
+                if ((j != p) && (!sameCount || (j + 1 == p) || (j == p + 1)) && ((moveOf(a, o) * 4) <= move) && movedLess(a, o) && sameLook(a, o) && sameCorners(curRects[c], prevRects[j], true)) {
                     return true;
                 }
             }
 
             for (size_t k = 0; k < curRects.size(); k++) {
                 const DrawCall &o = *curRects[k].call;
-                if ((k != c) && ((moveOf(o, b) * 4) <= move) && movedLess(o, b) && sameLook(o, b) && sameCorners(curRects[k], prevRects[p], true)) {
+                if ((k != c) && (!sameCount || (k + 1 == c) || (k == c + 1)) && ((moveOf(o, b) * 4) <= move) && movedLess(o, b) && sameLook(o, b) && sameCorners(curRects[k], prevRects[p], true)) {
                     return true;
                 }
             }
