@@ -924,7 +924,14 @@ namespace RT64 {
                 {
                     PhaseTimer phaseTimer(this, PhaseWorkload);
                     ext.workloadQueue->waitForWorkloadId(present.drawnWorkloadId);
+                }
 
+                if (!presentThreadRunning) {
+                    continue;
+                }
+
+                {
+                    PhaseTimer phaseTimer(this, PhaseWorkload);
                     // SkipBuffering shows the newest frame drawn into a framebuffer the VI has shown, as soon as its first
                     // display frame is drawn: often the one after the VI's, a present early. So the present for the
                     // VI's own frame can find that frame's display frames all shown, and shows nothing (shownAgain in
@@ -956,10 +963,6 @@ namespace RT64 {
                             ext.workloadQueue->waitForDrawingFrame(shownWorkloadId, std::chrono::microseconds(1000000 / viOriginalRate));
                         }
                     }
-                }
-
-                if (!presentThreadRunning) {
-                    continue;
                 }
 
 #           if defined(__EMSCRIPTEN__)
