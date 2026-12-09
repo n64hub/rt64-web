@@ -913,8 +913,12 @@ namespace RT64 {
         };
 
         // The same textures, whatever the rect's size and scale; a tile copy's by what it holds, not by its ID, and a raw
-        // TMEM tile's by what its texcoords sample of TMEM where it has that hash (DrawCallTile::sampledHash).
-        auto sameTiles = [&](const DrawCall &a, const DrawCall &b) {
+        // TMEM tile's by what its texcoords sample of TMEM where it has that hash (DrawCallTile::sampledHash). Each call's
+        // tiles are its own frame's: aData's for a, bData's for b (sameTiles() is a rect of this frame against one of the
+        // frame before, sameLookNow() two of this frame). Two of this frame looked up as one of each read b's tiles past
+        // the end of the frame before's when this frame had more: Excitebike 64's Canyon Chasm at 4K and 120 Hz crashed
+        // there 15 s into its race in one run in six, and the game froze behind the crash.
+        auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
             if (a.tileCount != b.tileCount) {
                 return false;
             }
@@ -925,14 +929,20 @@ namespace RT64 {
                     sameColor(a.rdpParams.envColor, b.rdpParams.envColor);
             }
 
+            const size_t aEnd = size_t(a.tileIndex) + a.tileCount;
+            const size_t bEnd = size_t(b.tileIndex) + b.tileCount;
+            if ((aEnd > aData.callTiles.size()) || (aEnd > aData.rdpTiles.size()) || (bEnd > bData.callTiles.size()) || (bEnd > bData.rdpTiles.size())) {
+                return false;
+            }
+
             for (uint32_t t = 0; t < a.tileCount; t++) {
-                const DrawCallTile &ca = curData.callTiles[a.tileIndex + t];
-                const DrawCallTile &cb = prevData.callTiles[b.tileIndex + t];
+                const DrawCallTile &ca = aData.callTiles[a.tileIndex + t];
+                const DrawCallTile &cb = bData.callTiles[b.tileIndex + t];
                 const bool sameTexels = (ca.tileCopyUsed || cb.tileCopyUsed) ?
                     (ca.tileCopyUsed && cb.tileCopyUsed && (ca.tileCopySource == cb.tileCopySource)) :
                     (((ca.sampledHash != 0) ? ca.sampledHash : ca.tmemHashOrID) == ((cb.sampledHash != 0) ? cb.sampledHash : cb.tmemHashOrID));
-                const interop::RDPTile &ta = curData.rdpTiles[a.tileIndex + t];
-                const interop::RDPTile &tb = prevData.rdpTiles[b.tileIndex + t];
+                const interop::RDPTile &ta = aData.rdpTiles[a.tileIndex + t];
+                const interop::RDPTile &tb = bData.rdpTiles[b.tileIndex + t];
                 if (!sameTexels ||
                     (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (ta.palette != tb.palette) || (ta.masks != tb.masks) || (ta.maskt != tb.maskt) ||
                     (ta.cms != tb.cms) || (ta.cmt != tb.cmt) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
@@ -945,9 +955,18 @@ namespace RT64 {
             return true;
         };
 
-        // The same textures at the same scale, whatever the rect's size.
+        auto sameTiles = [&](const DrawCall &a, const DrawCall &b) {
+            return sameTilesIn(a, curData, b, prevData);
+        };
+
+        // The same textures at the same scale, whatever the rect's size: a rect of this frame and one of the frame before.
         auto sameLook = [&](const DrawCall &a, const DrawCall &b) {
             return (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy) && sameTiles(a, b);
+        };
+
+        // The same, for two rects of this frame.
+        auto sameLookNow = [&](const DrawCall &a, const DrawCall &b) {
+            return (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy) && sameTilesIn(a, curData, b, curData);
         };
 
         auto sameTextures = [&](const DrawCall &a, const DrawCall &b) {
@@ -2014,7 +2033,7 @@ namespace RT64 {
                 const DrawCall &c = *curRects[n].call;
                 const DrawCall &d = *prevRects[curFound[n]].call;
                 const int32_t distance = abs(c.gameRect.ulx - a.gameRect.ulx) + abs(c.gameRect.uly - a.gameRect.uly);
-                if ((distance < nearest) && sameLook(c, a)) {
+                if ((distance < nearest) && sameLookNow(c, a)) {
                     nearest = distance;
                     nearX = c.gameRect.ulx - d.gameRect.ulx;
                     nearY = c.gameRect.uly - d.gameRect.uly;
@@ -2086,7 +2105,7 @@ namespace RT64 {
                 const DrawCall &n = *curRects[k].call;
                 const DrawCall &m = *prevRects[curFound[k]].call;
                 const int32_t distance = abs(n.gameRect.ulx - curCall.gameRect.ulx) + abs(n.gameRect.uly - curCall.gameRect.uly);
-                if ((distance < nearest) && sameTextures(n, m) && sameLook(n, curCall)) {
+                if ((distance < nearest) && sameTextures(n, m) && sameLookNow(n, curCall)) {
                     nearest = distance;
                     nearX = n.gameRect.ulx - m.gameRect.ulx;
                     nearY = n.gameRect.uly - m.gameRect.uly;
