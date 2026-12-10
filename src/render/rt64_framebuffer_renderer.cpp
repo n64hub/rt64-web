@@ -65,9 +65,14 @@ namespace RT64 {
             };
 
             // A coordinate with an extended origin is snapped to the grid of whole N64 pixels the centered picture
-            // is on, toward its origin's edge: down on the left half, up on the right half, so a coordinate at the
-            // window's right edge isn't left short of it when the width isn't a multiple of the scale (Turok 3's
-            // cutscene bars at 1280x720 ended at 1278). Past the target it is clipped, as the left's is.
+            // is on (where coord + horizontalMisalignment is a multiple of the scale), toward its origin's edge: down
+            // on the left half, up on the right half, so a coordinate at the window's right edge isn't left short of it
+            // when the width isn't a multiple of the scale (Turok 3's cutscene bars at 1280x720 ended at 1278). Past
+            // the target it is clipped, as the left's is. One already on the grid stays where it is: snapped down to a
+            // multiple of the scale and then moved left by the misalignment, it went a whole N64 pixel left of the grid
+            // point it was on (Mario Party's Slot Machine at 4096x2160, 9 pixels an N64 pixel and 4 misaligned: the
+            // dimmed sides of its spotlight, centered rects, drew a pixel left of the light between them, a line left
+            // undimmed down the light's left edge and one dimmed twice down its right).
             auto correctMisalignment = [=](int32_t coord, uint16_t origin) {
                 if (origin < G_EX_ORIGIN_NONE) {
                     const int32_t alignment = int32_t(std::lround(resScale[1]));
@@ -76,7 +81,8 @@ namespace RT64 {
                         return coord + ((remainder < 0) ? (remainder + alignment) : remainder);
                     }
 
-                    return int32_t(coord - (coord % alignment)) - horizontalMisalignment;
+                    const int32_t remainder = (coord + horizontalMisalignment) % alignment;
+                    return coord - ((remainder < 0) ? (remainder + alignment) : remainder);
                 }
                 else {
                     return coord;
@@ -114,7 +120,7 @@ namespace RT64 {
             }
         };
         
-        // As convertFixedRect's: toward the origin's edge, up on the right half.
+        // As convertFixedRect's: toward the origin's edge, up on the right half, one on the grid staying put.
         auto correctMisalignment = [=](float coord, uint16_t origin) {
             if (origin < G_EX_ORIGIN_NONE) {
                 if (origin > G_EX_ORIGIN_CENTER) {
@@ -122,7 +128,8 @@ namespace RT64 {
                     return coord + ((remainder < 0.0f) ? (remainder + resScale[1]) : remainder);
                 }
 
-                return (coord - std::fmod(coord, resScale[1])) - horizontalMisalignment;
+                const float remainder = std::fmod(coord + horizontalMisalignment, resScale[1]);
+                return coord - ((remainder < 0.0f) ? (remainder + resScale[1]) : remainder);
             }
             else {
                 return coord;
