@@ -217,7 +217,12 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     if (!renderFlagUpscale2D(rp.flags)) {
         float2 screenPos = floor(vertexPosition.xy);
         screenPos.x += FbParams.horizontalMisalignment;
-        lowResUV -= fmod(screenPos.xy, FbParams.resolutionScale.yy) * float2(ddxVertexUV.x, ddyVertexUV.y);
+        // fmod divides, and a GPU that divides with an approximate reciprocal (AMD RDNA3 under RADV) gives back the
+        // scale itself instead of 0 for a pixel on an exact multiple of a scale that isn't a power of two (3x, 5x, 6x):
+        // that pixel's UV lands a texel early and the first column of each 2D strip samples outside its tile.
+        float2 subPixel = fmod(screenPos.xy, FbParams.resolutionScale.yy);
+        subPixel = select(subPixel >= FbParams.resolutionScale.yy, subPixel - FbParams.resolutionScale.yy, subPixel);
+        lowResUV -= subPixel * float2(ddxVertexUV.x, ddyVertexUV.y);
     }
 
     // A high resolution tile is sampled at vertexUV, which on a rect drawn backwards (a negative dsdx or dtdy) runs
