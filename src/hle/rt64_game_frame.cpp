@@ -2020,11 +2020,19 @@ namespace RT64 {
         // Where the paired look-alike nearest it on the screen moved farther than its side, as a view turning fast moves
         // them, a rect moved from j alike with that one (movesAlike), by the edge each way that moved nearer its move: the
         // other edge of a rect cut there moved by the cut too. Mario Party 2's tree room, turning, paired an apple cut at
-        // the window's top with its own in draw order, 11 pixels left, as the apples beside it moved 46 right.
-        auto edgeAlike = [&](size_t r, size_t j) {
+        // the window's top with its own in draw order, 11 pixels left, as the apples beside it moved 46 right. That
+        // look-alike and its move are r's alone, so they are found once for r (nearAlike), not again for each j: found
+        // for each, the search below asked every rect of the frame for each pair of one of this frame and one before,
+        // 27 million look comparisons a frame for the 300 strips of Mario Party's Memory Match intro, 35-60 ms each.
+        struct NearAlike {
+            int32_t nearest = INT32_MAX;
+            int32_t x = 0;
+            int32_t y = 0;
+        };
+
+        auto nearAlike = [&](size_t r) {
             const DrawCall &a = *curRects[r].call;
-            const DrawCall &b = *prevRects[j].call;
-            int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
+            NearAlike alike;
             for (size_t n = 0; n < curRects.size(); n++) {
                 if ((n == r) || (curFound[n] >= prevRects.size())) {
                     continue;
@@ -2033,13 +2041,20 @@ namespace RT64 {
                 const DrawCall &c = *curRects[n].call;
                 const DrawCall &d = *prevRects[curFound[n]].call;
                 const int32_t distance = abs(c.gameRect.ulx - a.gameRect.ulx) + abs(c.gameRect.uly - a.gameRect.uly);
-                if ((distance < nearest) && sameLookNow(c, a)) {
-                    nearest = distance;
-                    nearX = c.gameRect.ulx - d.gameRect.ulx;
-                    nearY = c.gameRect.uly - d.gameRect.uly;
+                if ((distance < alike.nearest) && sameLookNow(c, a)) {
+                    alike.nearest = distance;
+                    alike.x = c.gameRect.ulx - d.gameRect.ulx;
+                    alike.y = c.gameRect.uly - d.gameRect.uly;
                 }
             }
 
+            return alike;
+        };
+
+        auto edgeAlike = [&](size_t r, size_t j, const NearAlike &alike) {
+            const DrawCall &a = *curRects[r].call;
+            const DrawCall &b = *prevRects[j].call;
+            const int32_t nearest = alike.nearest, nearX = alike.x, nearY = alike.y;
             const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly);
             if ((nearest == INT32_MAX) || ((abs(nearX) + abs(nearY)) <= side)) {
                 return true;
@@ -2062,11 +2077,12 @@ namespace RT64 {
             }
 
             const DrawCall &curCall = *curRects[r].call;
-            const bool ownAlike = (curOwn[r] < prevRects.size()) && edgeAlike(r, curOwn[r]);
+            const NearAlike alike = nearAlike(r);
+            const bool ownAlike = (curOwn[r] < prevRects.size()) && edgeAlike(r, curOwn[r], alike);
             int32_t nearest = INT32_MAX;
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
-                if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
+                if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j, alike) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
                     sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) || !edgesFollow(curRects[r], prevRects[j]))
                 {
                     continue;
