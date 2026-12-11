@@ -215,14 +215,21 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     
     float2 lowResUV = vertexUV;
     if (!renderFlagUpscale2D(rp.flags)) {
-        float2 screenPos = floor(vertexPosition.xy);
-        screenPos.x += FbParams.horizontalMisalignment;
         // fmod divides, and a GPU that divides with an approximate reciprocal (AMD RDNA3 under RADV) gives back the
-        // scale itself instead of 0 for a pixel on an exact multiple of a scale that isn't a power of two (3x, 5x, 6x):
-        // that pixel's UV lands a texel early and the first column of each 2D strip samples outside its tile.
-        float2 subPixel = fmod(screenPos.xy, FbParams.resolutionScale.yy);
-        subPixel = select(subPixel >= FbParams.resolutionScale.yy, subPixel - FbParams.resolutionScale.yy, subPixel);
-        lowResUV -= subPixel * float2(ddxVertexUV.x, ddyVertexUV.y);
+        // scale, or a hair less where fmod is frac(x / y) * y (DXIL's), instead of 0 for a pixel on a multiple of a scale
+        // that isn't a power of two (3x, 5x, 6x), as any GPU does for a Manual scale that rounds up as a float (3.2):
+        // that pixel's UV lands a texel early and the first column of each 2D strip samples outside its tile. So the
+        // position is first taken down by whole native pixels to below the scale, where the fmod below can't wrap. A
+        // remainder within 1/64 of the scale is the division's error, under 1/128 at any texture width (16384), and is
+        // none: Auto's scale is whole, so a real remainder is a whole number. The misalignment the next line adds is
+        // taken off here (it is whole), so a recomp's own version of the fmod line still takes this one in.
+        float2 nativeScale = FbParams.resolutionScale.yy;
+        float2 alignedPos = floor(vertexPosition.xy) + float2(FbParams.horizontalMisalignment, 0.0f);
+        float2 subPixel = alignedPos - floor(alignedPos / nativeScale) * nativeScale;
+        subPixel = select(subPixel > nativeScale - 1.0f / 64.0f, subPixel - nativeScale, subPixel);
+        float2 screenPos = subPixel - float2(FbParams.horizontalMisalignment, 0.0f);
+        screenPos.x += FbParams.horizontalMisalignment;
+        lowResUV -= fmod(screenPos.xy, FbParams.resolutionScale.yy) * float2(ddxVertexUV.x, ddyVertexUV.y);
     }
 
     // A high resolution tile is sampled at vertexUV, which on a rect drawn backwards (a negative dsdx or dtdy) runs
