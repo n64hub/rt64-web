@@ -1739,7 +1739,21 @@ namespace RT64 {
                 }
 
                 // The move of the group's rects, near (movedLess, taken within an eighth of the move) or far (fartherMove,
-                // within a quarter), that takes the most of them onto a rect of the frame before with their look.
+                // within a quarter), that takes the most of them onto a rect of the frame before with their look. Of
+                // those that drew something: a rect wholly outside its scissor draws nothing, and where the game draws
+                // one strip of a row past the scissor's edge, the step of the row's width that drops it takes it onto a
+                // look-alike too, one more than the row's own step takes. Mario Party 3's Vine With Me in its original
+                // aspect draws each canopy row as four strips 150 pixels wide on a scissor 320 wide, the last wholly
+                // past its right edge, and as a row scrolled 2 pixels past a strip's width (from -149, 1, 151 and 301 to
+                // -1, 149, 299 and 449) the step of 148 took all four onto a strip and the row's own step of 2 three:
+                // every strip of the row paired with the one left of it, and the frames between drew the canopy up to
+                // 111 pixels left of where it was, sliding it back over the game frame, twice in a race of a minute.
+                // Counting those that drew, both take three, and the smaller, the row's own, is the one they share.
+                auto drewNothing = [](const DrawCall &a) {
+                    return (a.gameRect.lrx <= a.scissorRect.ulx) || (a.gameRect.ulx >= a.scissorRect.lrx) ||
+                        (a.gameRect.lry <= a.scissorRect.uly) || (a.gameRect.uly >= a.scissorRect.lry);
+                };
+
                 size_t bestTaken = 0;
                 int64_t bestOff = 0;
                 int32_t bestSize = 0, bestX = 0, bestY = 0;
@@ -1766,6 +1780,10 @@ namespace RT64 {
                         size_t taken = 0;
                         int64_t off = 0;
                         for (size_t c : groupCur) {
+                            if (drewNothing(*curRects[c].call)) {
+                                continue;
+                            }
+
                             int32_t least = INT32_MAX;
                             for (size_t j : groupPrev) {
                                 least = std::min(least, offBy(c, j, move.first, move.second));
