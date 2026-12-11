@@ -578,7 +578,22 @@ namespace RT64 {
 #           if defined(__EMSCRIPTEN__)
                 pacingShown++;
 #           endif
+                const Timestamp lastTimestamp = presentTimestamp;
                 presentTimestamp = Timer::current();
+#           if !defined(__EMSCRIPTEN__)
+                // With newestFrameFirst, a present after the game frame's first was drawn after its wait, so it goes out
+                // its draw later than the refresh it waited for. The next refresh is a period after that one, not after
+                // the present, or every period would be the draw longer: at 120 Hz 8.5 ms with a draw of 0.2 ms, and
+                // 12.5 with one of 4. A present a whole period past its refresh starts the refreshes from itself, and
+                // so does a game frame's first, which keeps them in step with the game's swaps.
+                if (newestFrameFirst && (i > 0) && (lastTimestamp != Timestamp()) && (targetRate > viOriginalRate)) {
+                    const auto presentPeriod = std::chrono::nanoseconds(1'000'000'000 / targetRate);
+                    if ((presentTimestamp - lastTimestamp) < (2 * presentPeriod)) {
+                        presentTimestamp = lastTimestamp + presentPeriod;
+                    }
+                }
+#           endif
+
                 PhaseTimer phaseTimer(this, PhasePresent);
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
                 presentProfiler.logAndRestart();
