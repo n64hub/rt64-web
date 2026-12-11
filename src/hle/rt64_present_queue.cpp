@@ -330,6 +330,21 @@ namespace RT64 {
             }
         }
 
+#   if !defined(__EMSCRIPTEN__)
+        // With newestFrameFirst, a present after the game frame's first is drawn after its wait, so it goes out its draw
+        // later than the refresh it waited for. The next refresh is a period after that one, not after the present, or
+        // every period would be the draw longer: at 120 Hz 8.5 ms with a draw of 0.2 ms, and 12.5 with one of 4. A present
+        // a whole period past its refresh starts the refreshes from itself, and so does a game frame's first, which keeps
+        // them in step with the game's swaps.
+        Timestamp refreshWaited;
+        const auto countFromRefresh = [&]() {
+            if ((refreshWaited != Timestamp()) && (presentTimestamp >= refreshWaited) &&
+                ((presentTimestamp - refreshWaited) < std::chrono::nanoseconds(1'000'000'000 / targetRate))) {
+                presentTimestamp = refreshWaited;
+            }
+        };
+#   endif
+
         // Create the framebuffers if necessary.
         if (swapChainFramebuffers.empty()) {
             uint32_t textureCount = ext.swapChain->getTextureCount();
@@ -382,7 +397,9 @@ namespace RT64 {
                         interpolatedLock.unlock();
                         if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
                             PhaseTimer sleepTimer(this, PhaseSleep);
-                            Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+                            countFromRefresh();
+                            refreshWaited = presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate);
+                            Timer::preciseSleepUntil(refreshWaited);
                         }
 
                         NewerFrame newer = newerFrame();
@@ -584,6 +601,10 @@ namespace RT64 {
                 presentProfiler.logAndRestart();
             }
         }
+
+#   if !defined(__EMSCRIPTEN__)
+        countFromRefresh();
+#   endif
 
         if (shownAgain) {
             notifyPresentId(present);
