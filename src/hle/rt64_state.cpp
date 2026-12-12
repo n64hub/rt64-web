@@ -288,6 +288,8 @@ namespace RT64 {
                     dstCallTile.reinterpretFmt = 0;
                     dstCallTile.tlut = rdp->otherMode.textLUT();
                     dstCallTile.sampledHash = 0;
+                    dstCallTile.drawnMinTexcoord = { INT_MAX, INT_MAX };
+                    dstCallTile.drawnMaxTexcoord = { INT_MIN, INT_MIN };
                     dstCallTile.minTexcoord = { INT_MAX, INT_MAX };
                     dstCallTile.maxTexcoord = { INT_MIN, INT_MIN };
 
@@ -795,17 +797,21 @@ namespace RT64 {
         // Measured as fullSync() does for a sync's TMEM; only a rect's is compared (sameTiles). Defined here, apart
         // from uploadTile's arguments and the lines beside them, which ports' own RT64 changes.
         auto sampledHash = [&](const DrawCallTile &callTile) -> uint64_t {
-            if (!callTile.validTexcoords()) {
+            // The texcoords as the game drew the call's rects (DrawCallTile::drawnMinTexcoord), not as the scissor
+            // cut them.
+            if (!callTile.validDrawnTexcoords()) {
                 return 0;
             }
 
+            const interop::int2 &minTexcoord = callTile.drawnMinTexcoord;
+            const interop::int2 &maxTexcoord = callTile.drawnMaxTexcoord;
             const auto &loadTile = callTile.loadTile;
             const float xScale = ShiftScaleMap[loadTile.shifts];
             const float yScale = ShiftScaleMap[loadTile.shiftt];
-            const int32_t minS = int(callTile.minTexcoord.x * xScale) - (loadTile.uls >> 2);
-            const int32_t minT = int(callTile.minTexcoord.y * yScale) - (loadTile.ult >> 2);
-            const int32_t maxS = int(ceilf(callTile.maxTexcoord.x * xScale)) - (loadTile.uls >> 2);
-            const int32_t maxT = int(ceilf(callTile.maxTexcoord.y * yScale)) - (loadTile.ult >> 2);
+            const int32_t minS = int(minTexcoord.x * xScale) - (loadTile.uls >> 2);
+            const int32_t minT = int(minTexcoord.y * yScale) - (loadTile.ult >> 2);
+            const int32_t maxS = int(ceilf(maxTexcoord.x * xScale)) - (loadTile.uls >> 2);
+            const int32_t maxT = int(ceilf(maxTexcoord.y * yScale)) - (loadTile.ult >> 2);
             if ((minS < 0) || (minT < 0)) {
                 return 0;
             }
