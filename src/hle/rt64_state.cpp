@@ -797,14 +797,15 @@ namespace RT64 {
         // Measured as fullSync() does for a sync's TMEM; only a rect's is compared (sameTiles). Defined here, apart
         // from uploadTile's arguments and the lines beside them, which ports' own RT64 changes.
         auto sampledHash = [&](const DrawCallTile &callTile) -> uint64_t {
-            // The texcoords as the game drew the call's rects (DrawCallTile::drawnMinTexcoord), not as the scissor
-            // cut them.
-            if (!callTile.validDrawnTexcoords()) {
+            // The texcoords as the game drew a rect (DrawCallTile::drawnMinTexcoord), not as the scissor cut it; a
+            // triangle's own.
+            const bool drawnRect = callTile.validDrawnTexcoords();
+            if (!drawnRect && !callTile.validTexcoords()) {
                 return 0;
             }
 
-            const interop::int2 &minTexcoord = callTile.drawnMinTexcoord;
-            const interop::int2 &maxTexcoord = callTile.drawnMaxTexcoord;
+            const interop::int2 &minTexcoord = drawnRect ? callTile.drawnMinTexcoord : callTile.minTexcoord;
+            const interop::int2 &maxTexcoord = drawnRect ? callTile.drawnMaxTexcoord : callTile.maxTexcoord;
             const auto &loadTile = callTile.loadTile;
             const float xScale = ShiftScaleMap[loadTile.shifts];
             const float yScale = ShiftScaleMap[loadTile.shiftt];

@@ -189,11 +189,11 @@ namespace RT64 {
         // start. matchRectScrolls pairs rects by it, where it has one, in place of tmemHashOrID.
         uint64_t sampledHash;
 
-        // RT64_INTERPOLATE_RECT_SCROLLS: the texcoords the call's rects and triangles span as the game drew them,
-        // before the scissor cuts a rect (minTexcoord and maxTexcoord are what it samples after the cut). sampledHash
-        // is taken from these: a rect the scissor cuts as its picture moves on past the edge samples another number of
-        // its rows each frame, and a hash of those changed every frame though its texture didn't, so matchRectScrolls
-        // found no rect it had been.
+        // RT64_INTERPOLATE_RECT_SCROLLS: the texcoords a rect's call spans as the game drew it, before the scissor
+        // cuts it (minTexcoord and maxTexcoord are what it samples after the cut); a triangles' call keeps none.
+        // sampledHash is taken from these where there are some: a rect the scissor cuts as its picture moves on past
+        // the edge samples another number of its rows each frame, and a hash of those changed every frame though its
+        // texture didn't, so matchRectScrolls found no rect it had been.
         interop::int2 drawnMinTexcoord;
         interop::int2 drawnMaxTexcoord;
 

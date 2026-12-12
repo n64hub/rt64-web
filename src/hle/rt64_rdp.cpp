@@ -1500,25 +1500,30 @@ namespace RT64 {
                 const float intV1 = (((ult << 7) + dtdy * ((flip ? leftPixels : topPixels) << 2)) >> 7) / 32.0f + vFractionOffset;
                 const float intU2 = (((uls << 7) + dsdx * ((flip ? bottomPixels : rightPixels) << 2)) >> 7) / 32.0f;
                 const float intV2 = (((ult << 7) + dtdy * ((flip ? rightPixels : bottomPixels) << 2)) >> 7) / 32.0f + vFractionOffset;
-                updateCallTexcoords(intU1, intV1, true, false);
-                updateCallTexcoords(intU2, intV2, true, false);
+                updateCallTexcoords(intU1, intV1);
+                updateCallTexcoords(intU2, intV2);
             }
-
-            // What the rect spans as the game drew it (DrawCallTile::drawnMinTexcoord), which its sampled hash is taken
-            // from. Mario Party 3's Awful Tower draws its sky as two pictures of columns of strips 18.75 lines tall
-            // every 16 lines, each from its own 114 by 17 texel CI8 texture hashed as raw TMEM, the two pictures
-            // overlapping by 0.75 line. As the tower climbs, a strip crossing the screen's bottom edge at line 240
-            // samples a row more or less each frame, and one moving onto that edge went from no sampled hash to one: in
-            // a climb at 4K, 771 of the 1962 strips that moved went unpaired with the same TMEM, 708 of them of the 866
-            // that moved below line 223. Drawn where the game put them in the frames between while the other picture
-            // slid, they left that overlap, and a black seam with a thin strip of the sky's colours flickered across
-            // the sky. Hashed as drawn, none did.
-            updateCallTexcoords(u1, v1, false, true);
-            updateCallTexcoords(u2, v2, false, true);
         }
         else {
             updateCallTexcoords(u1, v1);
             updateCallTexcoords(u2, v2);
+        }
+
+        // What the rect spans as the game drew it, before the scissor's cut (DrawCallTile::drawnMinTexcoord), which its
+        // sampled hash is taken from. Mario Party 3's Awful Tower draws its sky as two pictures of columns of strips
+        // 18.75 lines tall every 16 lines, each from its own 114 by 17 texel CI8 texture hashed as raw TMEM, the two
+        // pictures overlapping by 0.75 line. As the tower climbs, a strip crossing the screen's bottom edge at line 240
+        // samples a row more or less each frame, and one moving onto that edge went from no sampled hash to one: in a
+        // climb at 4K, 771 of the 1962 strips that moved went unpaired with the same TMEM, 708 of them of the 866 that
+        // moved below line 223. Drawn where the game put them in the frames between while the other picture slid, they
+        // left that overlap, and a black seam with a thin strip of the sky's colours flickered across the sky. Hashed
+        // as drawn, none did.
+        for (uint32_t t = 0; t < drawCall.tileCount; t++) {
+            DrawCallTile &callTile = workload.drawData.callTiles[drawCall.tileIndex + t];
+            callTile.drawnMinTexcoord.x = std::min({ callTile.drawnMinTexcoord.x, int(u1), int(u2) });
+            callTile.drawnMinTexcoord.y = std::min({ callTile.drawnMinTexcoord.y, int(v1), int(v2) });
+            callTile.drawnMaxTexcoord.x = std::max({ callTile.drawnMaxTexcoord.x, int(ceilf(u1)), int(ceilf(u2)) });
+            callTile.drawnMaxTexcoord.y = std::max({ callTile.drawnMaxTexcoord.y, int(ceilf(v1)), int(ceilf(v2)) });
         }
 
 #   if defined(__EMSCRIPTEN__)
@@ -1573,24 +1578,15 @@ namespace RT64 {
         drawRect(ulx, uly, lrx, lry, uls, ult, dsdx, dtdy, flip, extAlignment);
     }
 
-    void RDP::updateCallTexcoords(float u, float v, bool sampled, bool drawn) {
+    void RDP::updateCallTexcoords(float u, float v) {
         const int workloadCursor = state->ext.workloadQueue->writeCursor;
         Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
         for (uint32_t t = 0; t < state->drawCall.tileCount; t++) {
             DrawCallTile &callTile = workload.drawData.callTiles[state->drawCall.tileIndex + t];
-            if (sampled) {
-                callTile.minTexcoord.x = std::min(callTile.minTexcoord.x, int(u));
-                callTile.minTexcoord.y = std::min(callTile.minTexcoord.y, int(v));
-                callTile.maxTexcoord.x = std::max(callTile.maxTexcoord.x, int(ceilf(u)));
-                callTile.maxTexcoord.y = std::max(callTile.maxTexcoord.y, int(ceilf(v)));
-            }
-
-            if (drawn) {
-                callTile.drawnMinTexcoord.x = std::min(callTile.drawnMinTexcoord.x, int(u));
-                callTile.drawnMinTexcoord.y = std::min(callTile.drawnMinTexcoord.y, int(v));
-                callTile.drawnMaxTexcoord.x = std::max(callTile.drawnMaxTexcoord.x, int(ceilf(u)));
-                callTile.drawnMaxTexcoord.y = std::max(callTile.drawnMaxTexcoord.y, int(ceilf(v)));
-            }
+            callTile.minTexcoord.x = std::min(callTile.minTexcoord.x, int(u));
+            callTile.minTexcoord.y = std::min(callTile.minTexcoord.y, int(v));
+            callTile.maxTexcoord.x = std::max(callTile.maxTexcoord.x, int(ceilf(u)));
+            callTile.maxTexcoord.y = std::max(callTile.maxTexcoord.y, int(ceilf(v)));
         }
     }
 };
