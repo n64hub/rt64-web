@@ -222,12 +222,14 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         // position is first taken down by whole native pixels to below the scale, where the fmod below can't wrap. A
         // remainder within 1/64 of the scale is the division's error, under 1/128 at any texture width (16384), and is
         // none: Auto's scale is whole, so a real remainder is a whole number. The misalignment the next line adds is
-        // taken off here (it is whole), so a recomp's own version of the fmod line still takes this one in.
+        // taken off here (it is whole), so a recomp's own version of the fmod line still takes this one in, and the
+        // locals here are named apart from what such a version declares (a99c25b's subPixel).
         float2 nativeScale = FbParams.resolutionScale.yy;
         float2 alignedPos = floor(vertexPosition.xy) + float2(FbParams.horizontalMisalignment, 0.0f);
-        float2 subPixel = alignedPos - floor(alignedPos / nativeScale) * nativeScale;
-        subPixel = select(subPixel > nativeScale - 1.0f / 64.0f, subPixel - nativeScale, subPixel);
-        float2 screenPos = subPixel - float2(FbParams.horizontalMisalignment, 0.0f);
+        float2 alignedRemainder = alignedPos - floor(alignedPos / nativeScale) * nativeScale;
+        alignedRemainder = select(alignedRemainder > nativeScale - 1.0f / 64.0f, alignedRemainder - nativeScale,
+            alignedRemainder);
+        float2 screenPos = alignedRemainder - float2(FbParams.horizontalMisalignment, 0.0f);
         screenPos.x += FbParams.horizontalMisalignment;
         lowResUV -= fmod(screenPos.xy, FbParams.resolutionScale.yy) * float2(ddxVertexUV.x, ddyVertexUV.y);
     }
