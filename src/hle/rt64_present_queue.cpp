@@ -1000,7 +1000,7 @@ namespace RT64 {
                 if (presentThreadRunning) {
                     processCursor = threadCursor;
                     threadCursor = (threadCursor + 1) % presents.size();
-#               if defined(__EMSCRIPTEN__)
+#               if RT64_DROP_FOR_DRAWN_PRESENTS
                     // Decided once this present's workload is done (below).
                     newerQueued = false;
 #               else
@@ -1111,12 +1111,14 @@ namespace RT64 {
                     }
                 }
 
-#           if defined(__EMSCRIPTEN__)
+#           if RT64_DROP_FOR_DRAWN_PRESENTS
                 // A present is dropped for a newer one only if the newer one's workload is done too, so it can be shown in
                 // its place now. Decided when this one was taken from the queue, before its workload, a page whose workloads
                 // end later than the game's next present comes (a phone's CPU, slowed by its heat, at a level's start) found
                 // a newer one queued each time and dropped every present: Banjo-Tooie on a Galaxy S21 went on at 15-20 game
-                // frames a second showing none, for good. Workloads end in order, so the next one is the one to look at.
+                // frames a second showing none, for good. On the desktop, Mario Party 2's Coffin Congestion on Direct3D 12 at
+                // 120 Hz, its workloads two game frames behind the game, showed nothing for 18 s, then one picture for 27 s,
+                // while it ran on. Workloads end in order, so the next one is the one to look at.
                 {
                     const std::scoped_lock cursorLock(cursorMutex);
                     newerQueued = (writeCursor != threadCursor) && ext.workloadQueue->isWorkloadDone(presents[threadCursor].drawnWorkloadId);

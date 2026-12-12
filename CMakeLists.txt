@@ -48,6 +48,7 @@ option(RT64_SUBPIXEL_TEXRECTS "Draw a texrect that samples a texture in 1 or 2 c
 option(RT64_RECT_OWN_PIXEL_GRID "Step a texrect's texture a native pixel at a time from the rect's own left and top edges, each native pixel as wide as the rect is drawn, not on the screen's grid of native pixels as wide as they are tall, so that a rect drawn stretched (one that spans the scissor's width in a picture RT64 draws wider than 4:3) or off that grid samples no texel before its first, which a wrapped tile reads from its other side: a line at each tile's left edge (always on with Emscripten)" OFF)
 option(RT64_UPSCALED_RECT_LAST_TEXEL "Keep a texrect drawn upscaled (Upscale 2D: a scaled one under Scaled Only, every one under All) to the texels the RDP samples, from its first pixel's to its last's, so that the part of its last native pixel drawn at a high resolution doesn't step on into the texels the rect's texcoords reach past its last pixel's: a game that shrinks a picture by stepping a rect over more texels a pixel reaches the next picture on its texture page there, a line along the rect's right or bottom edge (always on with Emscripten)" OFF)
 option(RT64_EXPAND_SCREEN_VERTICES "Scale the screen x a game writes into a vertex itself (G_MODIFYVTX's XYSCREEN) toward its viewport's centre as its projection's x is scaled for a picture RT64 draws wider than 4:3 (Aspect Ratio Expand), so that a game that projects its own geometry draws it where its projected models and its 2D are, not stretched across the picture (always on with Emscripten)" OFF)
+option(RT64_DROP_FOR_DRAWN_PRESENTS "Drop a present for a newer one queued behind it only once the newer one's workload is done, so it can be shown in its place at once, where a desktop build decides it as it takes the present, before its workload: a game whose workloads end later than its next present comes then drops every present, and shows nothing while it runs on (always on with Emscripten)" OFF)
 
 if (NOT ${RT64_STATIC})
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -670,6 +671,9 @@ if (RT64_TILE_COPY_TMEM_FALLBACK OR RT64_WGSL)
 endif()
 if (RT64_REJ_WITHOUT_NEAR_CLIP OR RT64_WGSL)
     target_compile_definitions(rt64 PRIVATE RT64_REJ_WITHOUT_NEAR_CLIP=1)
+endif()
+if (RT64_DROP_FOR_DRAWN_PRESENTS OR RT64_WGSL)
+    target_compile_definitions(rt64 PRIVATE RT64_DROP_FOR_DRAWN_PRESENTS=1)
 endif()
 
 # Add common libraries.
