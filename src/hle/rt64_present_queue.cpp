@@ -13,6 +13,15 @@
 
 #include "rt64_workload_queue.h"
 
+#if defined(_WIN32)
+#   ifndef NOMINMAX
+#       define NOMINMAX
+#   endif
+#   include <windows.h>
+#   include <dwmapi.h>
+#   pragma comment(lib, "dwmapi.lib")
+#endif
+
 namespace RT64 {
     // PresentQueue
 
@@ -123,6 +132,7 @@ namespace RT64 {
         UserConfiguration::Filtering filtering;
         uint32_t viOriginalRate;
         uint32_t targetRate;
+        uint32_t swapChainRate;
         {
             std::scoped_lock<std::mutex> configurationLock(ext.sharedResources->configurationMutex);
             resolutionScale = ext.sharedResources->resolutionScale;
@@ -133,6 +143,7 @@ namespace RT64 {
             filtering = ext.sharedResources->userConfig.filtering;
             viOriginalRate = ext.sharedResources->viOriginalRate;
             targetRate = ext.sharedResources->targetRate;
+            swapChainRate = ext.sharedResources->swapChainRate;
         }
 
         // Presents are paced to a lower rate while the GPU can't keep up (pace()).
@@ -584,6 +595,15 @@ namespace RT64 {
                 else {
                     presentSlot = Timestamp();
                 }
+#           else
+                // At the game's own rate, on a display at least half again as fast.
+                if ((targetRate == 0) && (viOriginalRate > 0) && ((swapChainRate * 2) >= (viOriginalRate * 3))) {
+                    PhaseTimer phaseTimer(this, PhaseSleep);
+                    waitForOriginalSlot(viOriginalRate, swapChainRate);
+                }
+                else {
+                    presentSlot = Timestamp();
+                }
 #           endif
 
                 if (presentWaitEnabled) {
@@ -619,6 +639,111 @@ namespace RT64 {
         ext.sharedResources->interpolatedCondition.notify_all();
 #   endif
     }
+
+#if !defined(__EMSCRIPTEN__)
+    // The display's refreshes as the compositor times them (DWM, as the swap chain is windowed): when one is, and their
+    // period. False where it can't tell, or where its period isn't the swap chain's rate (another display's).
+    static bool compositorRefresh(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period) {
+#   if defined(_WIN32)
+        if (swapChainRate == 0) {
+            return false;
+        }
+
+        DWM_TIMING_INFO info = {};
+        info.cbSize = sizeof(info);
+        LARGE_INTEGER frequency, counter;
+        if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || (info.qpcRefreshPeriod == 0) || !QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter)) {
+            return false;
+        }
+
+        const Timestamp now = Timer::current();
+        const int64_t f = frequency.QuadPart;
+        auto toNanoseconds = [f](int64_t ticks) {
+            return std::chrono::nanoseconds((ticks / f) * 1'000'000'000LL + ((ticks % f) * 1'000'000'000LL) / f);
+        };
+
+        period = toNanoseconds(int64_t(info.qpcRefreshPeriod));
+        const std::chrono::nanoseconds expected(1'000'000'000LL / swapChainRate);
+        if ((period < (expected * 49 / 50)) || (period > (expected * 51 / 50))) {
+            return false;
+        }
+
+        vblank = now + std::chrono::duration_cast<Timestamp::duration>(toNanoseconds(int64_t(info.qpcVBlank) - counter.QuadPart));
+        return true;
+#   else
+        (void)(swapChainRate);
+        (void)(vblank);
+        (void)(period);
+        return false;
+#   endif
+    }
+
+    // At the game's own rate (Framerate Original) nothing else spaces the presents: each went out as soon as its frame
+    // was drawn, and the display showed it from its next refresh, so a frame drawn a few ms sooner or later than the one
+    // before could reach a refresh sooner or later too. Excitebike 64, 30 frames a second at 120 Hz and 4K, showed 27-155
+    // frames of a race's first 25 s for 5 refreshes, each beside one shown for 3, where each should get 4.
+    // So each present waits for its slot, a game frame after the last one's. The slots run behind the frames by a margin,
+    // and a frame drawn after its slot moves them to the margin after itself. Where the compositor says when the display
+    // refreshes, each slot is then moved to the middle of a refresh, never before its frame is drawn: a present half a
+    // refresh from either edge makes the same refresh whatever the few ms its wake and the present itself take, and a
+    // slot moved after a late frame stays a whole number of refreshes from the ones before.
+    // Drawing a frame takes longer now and then (in Excitebike's race at 4K, about one frame in a hundred was drawn
+    // 10-15 ms after the others' pace, now and then 35), so the slots stay where a late frame moved them, and the frames
+    // after it wait that much longer: moved back at the next frame, as they were, each late frame was a refresh too long
+    // beside one a refresh too short, and the next one late again. Only a frame more than LongSpare before its slot
+    // moves them back at once (the game's rate isn't the one it reports), and once every frame of the last
+    // OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they move
+    // earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
+    void PresentQueue::waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate) {
+        using namespace std::chrono_literals;
+        constexpr std::chrono::nanoseconds Margin = 2ms;
+        constexpr std::chrono::nanoseconds MaxSpare = 4ms;
+        constexpr uint32_t OriginalSlotWindow = 60;
+        const std::chrono::nanoseconds period(1'000'000'000 / originalRate);
+        const std::chrono::nanoseconds LongSpare = period * 3 / 4;
+        const Timestamp drawn = Timer::current();
+        const std::chrono::nanoseconds spare = std::chrono::duration_cast<std::chrono::nanoseconds>((presentSlot + period) - drawn);
+        if ((presentSlot == Timestamp()) || (spare <= 0ns) || (spare > LongSpare)) {
+            presentSlot = drawn + Margin;
+            originalSlotCount = 0;
+        }
+        else {
+            presentSlot += period;
+            originalSlotSpare = (originalSlotCount == 0) ? spare : std::min(originalSlotSpare, spare);
+            originalSlotCount++;
+        }
+
+        Timestamp vblank;
+        std::chrono::nanoseconds refresh(0);
+        const bool onRefreshes = compositorRefresh(swapChainRate, vblank, refresh);
+        if (onRefreshes) {
+            const int64_t r = refresh.count();
+            const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(presentSlot - vblank).count() % r) + r) % r;
+            int64_t shift = (r / 2) - phase;
+            if ((presentSlot + std::chrono::nanoseconds(shift)) < drawn) {
+                shift += r;
+            }
+
+            presentSlot += std::chrono::duration_cast<Timestamp::duration>(std::chrono::nanoseconds(shift));
+        }
+
+        Timer::preciseSleepUntil(presentSlot);
+
+        if (originalSlotCount >= OriginalSlotWindow) {
+            if (onRefreshes) {
+                const std::chrono::nanoseconds gain = originalSlotSpare - Margin;
+                if ((originalSlotSpare > (MaxSpare + refresh)) && (gain >= refresh)) {
+                    presentSlot -= std::chrono::duration_cast<Timestamp::duration>(refresh * (gain / refresh));
+                }
+            }
+            else if (originalSlotSpare > MaxSpare) {
+                presentSlot -= std::chrono::duration_cast<Timestamp::duration>(originalSlotSpare - Margin);
+            }
+
+            originalSlotCount = 0;
+        }
+    }
+#endif
 
     void PresentQueue::skipInterpolation() {
         {

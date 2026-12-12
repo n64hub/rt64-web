@@ -81,6 +81,9 @@ namespace RT64 {
         Timestamp pacingWaited;
         bool uncapped = false;
         Timestamp presentSlot;
+        // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
+        uint32_t originalSlotCount = 0;
+        std::chrono::nanoseconds originalSlotSpare = {};
 
         // present-stats (?present-stats): when each present was queued, and where the present thread's time went in the
         // game frames since it last waited for one or dropped one, which it prints at each one it drops (threadLoop()).
@@ -114,6 +117,7 @@ namespace RT64 {
         void setup(const External &ext);
         void threadPresent(const Present &present, bool &swapChainValid);
         void skipInterpolation();
+        void waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate);
         void pace(bool presentDropped);
         void resetBusyFrames();
         void reportDroppedPresent(int droppedCursor, int nextCursor);
