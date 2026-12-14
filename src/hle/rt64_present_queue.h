@@ -109,7 +109,6 @@ namespace RT64 {
         PresentQueue();
         ~PresentQueue();
         void reset();
-        void stopThread();
         void advanceToNextPresent();
         void repeatLastPresent();
         uint32_t previousWriteCursor() const;
@@ -125,5 +124,6 @@ namespace RT64 {
         void notifyPresentId(const Present &present);
         void threadAdvanceBarrier();
         void threadLoop();
+        void stopThread();
     };
 };

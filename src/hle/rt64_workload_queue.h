@@ -225,7 +225,6 @@ namespace RT64 {
         WorkloadQueue();
         ~WorkloadQueue();
         void reset();
-        void stopThreads();
         void advanceToNextWorkload();
 #   if RT64_GAME_FRAME_WORKLOADS
         void presentQueued(uint64_t presentWorkloadId, uint32_t fbAddress);
@@ -251,6 +250,7 @@ namespace RT64 {
         void threadAdvanceWorkloadId(uint64_t newWorkloadId);
         void renderThreadLoop();
         void idleThreadLoop();
+        void stopThreads();
         bool isWorkloadDone(uint64_t id);
         bool waitForDrawingFrame(uint64_t shownWorkloadId, std::chrono::microseconds timeout);
     };
