@@ -783,7 +783,12 @@ namespace RT64 {
         // The workload and present threads wait for each other (a present for the frame it shows, a frame for the present
         // that frees its targets), so both are stopped before either is joined. Joined one at a time, a thread still
         // running could wait for good for one already stopped (the present thread for an interpolated frame that would
-        // never be drawn), and the quit hung there, a game's window closed or the process told to end.
+        // never be drawn), and the quit hung there, a game's window closed or the process told to end. A frame held for
+        // a round of prebuilt shaders is let go first, so the quit doesn't wait for the round.
+        if (rasterShaderCache != nullptr) {
+            rasterShaderCache->stopPrebuild();
+        }
+
         if (workloadQueue != nullptr) {
             workloadQueue->stopThreads();
         }

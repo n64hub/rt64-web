@@ -400,7 +400,12 @@ namespace RT64 {
     }
 
     TextureCache::StreamThread::~StreamThread() {
-        threadRunning = false;
+        // Set under the stack's mutex, so a thread between its wait's check and its sleep can't miss the notify.
+        {
+            const std::unique_lock queueLock(textureCache->streamDescStackMutex);
+            threadRunning = false;
+        }
+
         textureCache->streamDescStackChanged.notify_all();
         thread->join();
         thread.reset(nullptr);
@@ -482,6 +487,7 @@ namespace RT64 {
         uploadResourcePool = directWorker->device->createPool(poolDesc);
 
         // Create upload thread.
+        uploadThreadRunning = true;
         uploadThread = std::make_unique<std::thread>(&TextureCache::uploadThreadLoop, this);
 
         // Create streaming threads.
@@ -497,7 +503,12 @@ namespace RT64 {
         streamThreads.clear();
 
         if (uploadThread != nullptr) {
-            uploadThreadRunning = false;
+            // Set under the queue's mutex, so the thread between its wait's check and its sleep can't miss the notify.
+            {
+                const std::unique_lock queueLock(uploadQueueMutex);
+                uploadThreadRunning = false;
+            }
+
             uploadQueueChanged.notify_all();
             uploadThread->join();
             uploadThread.reset();
@@ -985,8 +996,6 @@ namespace RT64 {
 
     void TextureCache::uploadThreadLoop() {
         Thread::setCurrentThreadName("RT64 Texture");
-
-        uploadThreadRunning = true;
 
         std::vector<TextureUpload> queueCopy;
         std::vector<TextureUpload> newQueue;

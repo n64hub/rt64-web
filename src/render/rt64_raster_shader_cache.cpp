@@ -62,12 +62,19 @@ namespace RT64 {
 
         this->shaderCache = shaderCache;
 
+        // Running is set before the thread starts: a stop can't come before the loop sets it and be lost.
+        threadRunning = true;
         thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
-        threadRunning = false;
     }
 
     RasterShaderCache::CompilationThread::~CompilationThread() {
-        threadRunning = false;
+        // The stop is set under the queue's mutex. A thread between its wait's check and its sleep would otherwise
+        // miss the notify and sleep for good, and this join would wait on it.
+        {
+            const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
+            threadRunning = false;
+        }
+
         shaderCache->descQueueChanged.notify_all();
         thread->join();
         thread.reset(nullptr);
@@ -78,8 +85,6 @@ namespace RT64 {
 
         // The shader compilation thread should have idle priority by default as the application can use the ubershader in the meantime.
         Thread::setCurrentThreadPriority(Thread::Priority::Idle);
-
-        threadRunning = true;
 
         while (threadRunning) {
             ShaderDescription shaderDesc;
@@ -139,12 +144,7 @@ namespace RT64 {
 
     RasterShaderCache::~RasterShaderCache() {
         compilationThreads.clear();
-        {
-            std::unique_lock<std::mutex> lock(prebuildMutex);
-            prebuildStop = true;
-        }
-
-        prebuildChanged.notify_all();
+        stopPrebuild();
         for (std::thread &thread : prebuildThreads) {
             thread.join();
         }
@@ -566,6 +566,18 @@ namespace RT64 {
 #   endif
     }
 
+    // Stops the prebuild threads at the shader each is building, and lets a frame held for a round (waitForPrebuild(),
+    // prebuildForGame()) go. At a quit (Application::end()), before the workload thread is joined, so the quit doesn't wait out
+    // the round.
+    void RasterShaderCache::stopPrebuild() {
+        {
+            std::unique_lock<std::mutex> lock(prebuildMutex);
+            prebuildStop = true;
+        }
+
+        prebuildChanged.notify_all();
+    }
+
     // Before each frame: holds it until the round is built, and then, if the last frame wanted prebuilt shaders,
     // decides what builds them (startPrebuild() says how). Returns whether the game was held.
     bool RasterShaderCache::waitForPrebuild() {
@@ -579,8 +591,8 @@ namespace RT64 {
         std::unique_lock<std::mutex> lock(prebuildMutex);
         while (true) {
             held = held || prebuildRoundHeld;
-            prebuildChanged.wait(lock, [this]() { return !prebuildRoundHeld; });
-            if (prebuildWanted.empty()) {
+            prebuildChanged.wait(lock, [this]() { return !prebuildRoundHeld || prebuildStop; });
+            if (prebuildWanted.empty() || prebuildStop) {
                 break;
             }
 
@@ -617,8 +629,11 @@ namespace RT64 {
             }
         }
 
+        const bool stopped = prebuildStop;
         lock.unlock();
-        held = buildMissed() || held;
+        if (!stopped) {
+            held = buildMissed() || held;
+        }
 #   endif
         return held;
     }
@@ -634,7 +649,7 @@ namespace RT64 {
 
         std::unique_lock<std::mutex> lock(prebuildMutex);
         startPrebuildRound(0, lock);
-        prebuildChanged.wait(lock, [this]() { return !prebuildRoundHeld; });
+        prebuildChanged.wait(lock, [this]() { return !prebuildRoundHeld || prebuildStop; });
 #   endif
     }
 
