@@ -47,9 +47,10 @@ namespace RT64 {
         };
 
         // Every draw's texture sampled at its nearest texel, whatever filter the game set (G_TF_BILERP, G_TF_AVERAGE
-        // or G_TF_POINT), for a game that mixes point-sampled and filtered art and a player who wants it one way.
+        // or G_TF_POINT), for a game that mixes point-sampled and filtered art and a player who wants it one way. Off
+        // unless a game sets it: the constructor sets only upstream's fields.
         struct TextureFilter {
-            bool forcePoint;
+            bool forcePoint = false;
         };
 
         Framebuffer framebuffer;
