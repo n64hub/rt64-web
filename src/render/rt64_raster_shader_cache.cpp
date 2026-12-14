@@ -138,17 +138,6 @@ namespace RT64 {
     }
 
     RasterShaderCache::~RasterShaderCache() {
-        // The compilation threads are stopped under the queue's mutex before their destructors join them. One between
-        // its wait's check and its sleep would otherwise miss the notify and sleep for good, and the join would wait on
-        // it: a game's window closed, or the process told to end.
-        {
-            const std::unique_lock<std::mutex> queueLock(descQueueMutex);
-            for (const std::unique_ptr<CompilationThread> &compilationThread : compilationThreads) {
-                compilationThread->threadRunning = false;
-            }
-        }
-
-        descQueueChanged.notify_all();
         compilationThreads.clear();
         stopPrebuild();
         for (std::thread &thread : prebuildThreads) {

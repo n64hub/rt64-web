@@ -773,9 +773,9 @@ namespace RT64 {
         };
     }
 
-    // Stops a queue's threads: their flag is set, and then each mutex their waits hold is taken and let go before their
+    // Stops a queue's threads, or a shader compilation thread: their flag is set, and then each mutex their waits hold is taken and let go before their
     // conditions are notified. A thread between a wait's check and its sleep holds that mutex, so by then it sleeps and
-    // the notify wakes it. The flag set and notified alone, as the queues' destructors do, a thread there slept through
+    // the notify wakes it. The flag set and notified alone, as their destructors do, a thread there slept through
     // it for good, and the quit hung on its join: a game's window closed, or the process told to end.
     static void stopThreads(std::atomic<bool> &running, std::initializer_list<std::mutex *> mutexes,
         std::initializer_list<std::condition_variable *> conditions) {
@@ -846,6 +846,14 @@ namespace RT64 {
         workloadVelocityUploader.reset();
         workloadTilesUploader.reset();
         sharedQueueResources.reset();
+
+        // The shader compilation threads are stopped the same way before their destructors join them.
+        if (rasterShaderCache != nullptr) {
+            for (const std::unique_ptr<RasterShaderCache::CompilationThread> &compilationThread : rasterShaderCache->compilationThreads) {
+                stopThreads(compilationThread->threadRunning, { &rasterShaderCache->descQueueMutex }, { &rasterShaderCache->descQueueChanged });
+            }
+        }
+
         rasterShaderCache.reset();
 #   if RT_ENABLED
         rtShaderCache.reset();
