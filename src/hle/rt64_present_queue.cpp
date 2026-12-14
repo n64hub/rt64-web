@@ -30,7 +30,8 @@ namespace RT64 {
     }
 
     PresentQueue::~PresentQueue() {
-        stopThread();
+        presentThreadRunning = false;
+        cursorCondition.notify_all();
 
         if (presentThread != nullptr) {
             presentThread->join();
@@ -38,25 +39,6 @@ namespace RT64 {
         }
 
         presentIdCondition.notify_all();
-    }
-
-    // Wakes every wait of the present thread, and of the workload thread's for it, to end, as WorkloadQueue::stopThreads()
-    // does for that queue.
-    void PresentQueue::stopThread() {
-        presentThreadRunning = false;
-
-        std::mutex *mutexes[] = { &cursorMutex, &presentIdMutex, (ext.sharedResources != nullptr) ? &ext.sharedResources->interpolatedMutex : nullptr };
-        for (std::mutex *mutex : mutexes) {
-            if (mutex != nullptr) {
-                std::scoped_lock<std::mutex> lock(*mutex);
-            }
-        }
-
-        cursorCondition.notify_all();
-        presentIdCondition.notify_all();
-        if (ext.sharedResources != nullptr) {
-            ext.sharedResources->interpolatedCondition.notify_all();
-        }
     }
 
     void PresentQueue::reset() {
@@ -392,15 +374,11 @@ namespace RT64 {
                 PhaseTimer phaseTimer(this, PhaseInterpolated);
                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
-                    return (frameCounters.available > targetIndex) || ((frameCounters.available == targetIndex) && frameCounters.skipped) || !presentThreadRunning;
+                    return (frameCounters.available > targetIndex) || ((frameCounters.available == targetIndex) && frameCounters.skipped);
                 });
 
-                // Stopping (stopThread()): the workload thread is stopping too and may never draw the frame, so none is shown.
-                if (!presentThreadRunning) {
-                    framesToPresent = i;
-                }
                 // Do not present any more frames after this one after reaching the last available frame if the workload was skipped.
-                else if ((frameCounters.available == targetIndex) && frameCounters.skipped) {
+                if ((frameCounters.available == targetIndex) && frameCounters.skipped) {
                     framesToPresent = std::min(int(frameCounters.available), i + 1);
                     frameCountersNextPresented = frameCounters.count;
                 }

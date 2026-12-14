@@ -25,7 +25,9 @@ namespace RT64 {
     }
 
     WorkloadQueue::~WorkloadQueue() {
-        stopThreads();
+        threadsRunning = false;
+        cursorCondition.notify_all();
+        idleCondition.notify_all();
 
         if (renderThread != nullptr) {
             renderThread->join();
@@ -38,27 +40,6 @@ namespace RT64 {
         }
 
         workloadIdCondition.notify_all();
-    }
-
-    // Wakes every wait of this queue's threads, and of the present thread's for them, to end: each checks threadsRunning
-    // under its mutex, so each mutex is taken before its notify, or a thread about to wait would miss it and wait for good.
-    // The present queue is stopped too before either is joined (Application::end()): each thread can wait for the other.
-    void WorkloadQueue::stopThreads() {
-        threadsRunning = false;
-
-        std::mutex *mutexes[] = { &cursorMutex, &idleMutex, &workloadIdMutex, (ext.sharedResources != nullptr) ? &ext.sharedResources->interpolatedMutex : nullptr };
-        for (std::mutex *mutex : mutexes) {
-            if (mutex != nullptr) {
-                std::scoped_lock<std::mutex> lock(*mutex);
-            }
-        }
-
-        cursorCondition.notify_all();
-        idleCondition.notify_all();
-        workloadIdCondition.notify_all();
-        if (ext.sharedResources != nullptr) {
-            ext.sharedResources->interpolatedCondition.notify_all();
-        }
     }
 
     void WorkloadQueue::reset() {
@@ -573,7 +554,7 @@ namespace RT64 {
 #           else
                 InterpolatedFrameCounters &curFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
-                    return (curFrameCounters.presented >= curFrameCounters.available) || !threadsRunning;
+                    return curFrameCounters.presented >= curFrameCounters.available;
                 });
 #           endif
             }
@@ -1658,7 +1639,7 @@ namespace RT64 {
                 else if (generateInterpolatedFrames) {
                     std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                     ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
-                        return (prevFrameCounters.presented == 0) || (prevFrameCounters.presented >= prevFrameCounters.available) || !threadsRunning;
+                        return (prevFrameCounters.presented == 0) || (prevFrameCounters.presented >= prevFrameCounters.available);
                     });
                 }
 
@@ -1795,9 +1776,9 @@ namespace RT64 {
                                     frameReduction = frameReduction || (prevFrameCounters.presented <= prevTargetIndex);
 #                               if RT64_GAME_FRAME_WORKLOADS
                                     // Only while a present holds them (InterpolatedFrameCounters::inUse).
-                                    return (prevFrameCounters.presented > prevTargetIndex) || !prevFrameCounters.inUse || !threadsRunning;
+                                    return (prevFrameCounters.presented > prevTargetIndex) || !prevFrameCounters.inUse;
 #                               else
-                                    return (prevFrameCounters.presented > prevTargetIndex) || !threadsRunning;
+                                    return prevFrameCounters.presented > prevTargetIndex;
 #                               endif
                                 });
                             }

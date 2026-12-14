@@ -773,6 +773,26 @@ namespace RT64 {
         };
     }
 
+    // Stops a queue's threads: their flag is set, and then each mutex their waits hold is taken and let go before their
+    // conditions are notified. A thread between a wait's check and its sleep holds that mutex, so by then it sleeps and
+    // the notify wakes it. The flag set and notified alone, as the queues' destructors do, a thread there slept through
+    // it for good, and the quit hung on its join: a game's window closed, or the process told to end.
+    static void stopThreads(std::atomic<bool> &running, std::initializer_list<std::mutex *> mutexes,
+        std::initializer_list<std::condition_variable *> conditions) {
+        running = false;
+        for (std::mutex *mutex : mutexes) {
+            if (mutex != nullptr) {
+                const std::unique_lock<std::mutex> lock(*mutex);
+            }
+        }
+
+        for (std::condition_variable *condition : conditions) {
+            if (condition != nullptr) {
+                condition->notify_all();
+            }
+        }
+    }
+
     void Application::end() {
 #   if SCRIPT_ENABLED
         if (currentScript != nullptr) {
@@ -780,25 +800,29 @@ namespace RT64 {
         }
 #   endif
 
-        // The workload and present threads wait for each other (a present for the frame it shows, a frame for the present
-        // that frees its targets), so both are stopped before either is joined. Joined one at a time, a thread still
-        // running could wait for good for one already stopped (the present thread for an interpolated frame that would
-        // never be drawn), and the quit hung there, a game's window closed or the process told to end. A frame held for
-        // a round of prebuilt shaders is let go first, so the quit doesn't wait for the round.
+        // A frame held for a round of prebuilt shaders is let go first, so the quit doesn't wait out the round.
         if (rasterShaderCache != nullptr) {
             rasterShaderCache->stopPrebuild();
         }
 
+        state.reset();
+
+        // Each queue's threads are stopped without a lost wakeup (stopThreads()) before its destructor joins them.
         if (workloadQueue != nullptr) {
-            workloadQueue->stopThreads();
+            std::mutex *interpolatedMutex = (sharedQueueResources != nullptr) ? &sharedQueueResources->interpolatedMutex : nullptr;
+            std::condition_variable *interpolatedCondition = (sharedQueueResources != nullptr) ? &sharedQueueResources->interpolatedCondition : nullptr;
+            stopThreads(workloadQueue->threadsRunning,
+                { &workloadQueue->cursorMutex, &workloadQueue->idleMutex, &workloadQueue->workloadIdMutex, interpolatedMutex },
+                { &workloadQueue->cursorCondition, &workloadQueue->idleCondition, &workloadQueue->workloadIdCondition, interpolatedCondition });
         }
+
+        workloadQueue.reset();
 
         if (presentQueue != nullptr) {
-            presentQueue->stopThread();
+            stopThreads(presentQueue->presentThreadRunning, { &presentQueue->cursorMutex, &presentQueue->presentIdMutex },
+                { &presentQueue->cursorCondition, &presentQueue->presentIdCondition });
         }
 
-        state.reset();
-        workloadQueue.reset();
         presentQueue.reset();
 
         // Call the deinit hook if one was attached.
