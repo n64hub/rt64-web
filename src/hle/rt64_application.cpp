@@ -780,6 +780,18 @@ namespace RT64 {
         }
 #   endif
 
+        // The workload and present threads wait for each other (a present for the frame it shows, a frame for the present
+        // that frees its targets), so both are stopped before either is joined. Joined one at a time, a thread still
+        // running could wait for good for one already stopped (the present thread for an interpolated frame that would
+        // never be drawn), and the quit hung there, a game's window closed or the process told to end.
+        if (workloadQueue != nullptr) {
+            workloadQueue->stopThreads();
+        }
+
+        if (presentQueue != nullptr) {
+            presentQueue->stopThread();
+        }
+
         state.reset();
         workloadQueue.reset();
         presentQueue.reset();

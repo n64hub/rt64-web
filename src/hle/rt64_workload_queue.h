@@ -225,6 +225,7 @@ namespace RT64 {
         WorkloadQueue();
         ~WorkloadQueue();
         void reset();
+        void stopThreads();
         void advanceToNextWorkload();
 #   if RT64_GAME_FRAME_WORKLOADS
         void presentQueued(uint64_t presentWorkloadId, uint32_t fbAddress);
