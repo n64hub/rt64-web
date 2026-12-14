@@ -62,19 +62,12 @@ namespace RT64 {
 
         this->shaderCache = shaderCache;
 
-        // Running is set before the thread starts: a stop can't come before the loop sets it and be lost.
-        threadRunning = true;
         thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
+        threadRunning = false;
     }
 
     RasterShaderCache::CompilationThread::~CompilationThread() {
-        // The stop is set under the queue's mutex. A thread between its wait's check and its sleep would otherwise
-        // miss the notify and sleep for good, and this join would wait on it.
-        {
-            const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
-            threadRunning = false;
-        }
-
+        threadRunning = false;
         shaderCache->descQueueChanged.notify_all();
         thread->join();
         thread.reset(nullptr);
@@ -85,6 +78,8 @@ namespace RT64 {
 
         // The shader compilation thread should have idle priority by default as the application can use the ubershader in the meantime.
         Thread::setCurrentThreadPriority(Thread::Priority::Idle);
+
+        threadRunning = true;
 
         while (threadRunning) {
             ShaderDescription shaderDesc;
@@ -143,6 +138,17 @@ namespace RT64 {
     }
 
     RasterShaderCache::~RasterShaderCache() {
+        // The compilation threads are stopped under the queue's mutex before their destructors join them. One between
+        // its wait's check and its sleep would otherwise miss the notify and sleep for good, and the join would wait on
+        // it: a game's window closed, or the process told to end.
+        {
+            const std::unique_lock<std::mutex> queueLock(descQueueMutex);
+            for (const std::unique_ptr<CompilationThread> &compilationThread : compilationThreads) {
+                compilationThread->threadRunning = false;
+            }
+        }
+
+        descQueueChanged.notify_all();
         compilationThreads.clear();
         stopPrebuild();
         for (std::thread &thread : prebuildThreads) {
