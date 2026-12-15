@@ -632,6 +632,11 @@ namespace RT64 {
             discardRegionsTMEM(0, std::min(tmemStart, rightWords), tmemMask);
         }
         else {
+            // An RGBA32 load writes the same words of TMEM's upper half too, where insertRegionsTMEM() tags them for it.
+            if (tmemMask == RDP_TMEM_MASK128) {
+                discardRegionsTMEM(tmemStart + (RDP_TMEM_WORDS >> 1), tmemWords, RDP_TMEM_MASK64);
+            }
+
             auto it = activeRegionsTMEM.begin();
             const uint32_t tmemEnd = tmemStart + tmemWords;
             while (it != activeRegionsTMEM.end()) {
