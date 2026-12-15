@@ -162,6 +162,9 @@ namespace RT64 {
             std::set<RenderTarget *> transitionRenderTargetSet;
             RenderTargetDrawCall renderTargetDrawCall;
             RenderViewport viewport;
+
+            // FbParams.resolution, which the depth groups' copies (DepthGroupCopyVS.hlsl) place triangles with as RasterVS does.
+            interop::float2 resolution = { 0.0f, 0.0f };
         };
 
         std::vector<Framebuffer> framebufferVector;

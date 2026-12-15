@@ -11,6 +11,7 @@
 #include "hle/rt64_color_converter.h"
 #include "gbi/rt64_f3d.h"
 #include "hle/rt64_frame_dump.h"
+#include "shared/rt64_depth_group_copy.h"
 #include "shared/rt64_framebuffer_params.h"
 #include "shared/rt64_raster_params.h"
 
@@ -792,7 +793,33 @@ namespace RT64 {
                     break;
                 }
 
-                if (drawCall.type == InstanceDrawCall::Type::DepthSave) {
+                // Copying the whole target costs a frame its pace at a high resolution once a scene has dozens of groups,
+                // so the copy draws the group's own triangles again and only covers where they land. Save and restore
+                // decide the same from the same calls. A group with any other call, or one whose indices a compute
+                // shader writes later in the scene (vertexTestZ), copies the whole target.
+                const bool save = (drawCall.type == InstanceDrawCall::Type::DepthSave);
+                bool copyByTriangles = (drawCall.depthGroup.count > 0);
+                for (uint32_t c = 0; copyByTriangles && (c < drawCall.depthGroup.count); c++) {
+                    const InstanceDrawCall &groupCall = instanceDrawCallVector[rasterScene.instanceIndices[drawCall.depthGroup.first + c]];
+                    copyByTriangles = (groupCall.type == InstanceDrawCall::Type::IndexedTriangles) && !groupCall.triangles.vertexTestZ;
+                }
+
+                if (copyByTriangles && fbStorage->depthTarget->beginDepthGroupCopy(worker, save, framebuffer.viewport, shaderLibrary)) {
+                    worker->commandList->setVertexBuffers(0, indexedVertexViews.data(), 1, vertexInputSlots.data());
+                    worker->commandList->setIndexBuffer(&indexBufferView);
+
+                    interop::DepthGroupCopyCB copyCB;
+                    copyCB.resolution = framebuffer.resolution;
+                    copyCB.padding = { 0.0f, 0.0f };
+                    for (uint32_t c = 0; c < drawCall.depthGroup.count; c++) {
+                        const InstanceDrawCall &groupCall = instanceDrawCallVector[rasterScene.instanceIndices[drawCall.depthGroup.first + c]];
+                        copyCB.screenScale = groupCall.triangles.screenScale;
+                        copyCB.screenOffset = groupCall.triangles.screenOffset;
+                        worker->commandList->setGraphicsPushConstants(0, &copyCB);
+                        worker->commandList->drawIndexedInstanced(groupCall.triangles.faceCount * 3, 1, groupCall.triangles.indexStart, 0, 0);
+                    }
+                }
+                else if (save) {
                     fbStorage->depthTarget->saveDepth(worker);
                 }
                 else {
@@ -1592,9 +1619,24 @@ namespace RT64 {
                 return;
             }
 
+            // Each op knows where its group's calls are in the scene's new instance indices, which the copy draws again
+            // so that it only covers where they draw: a save's first is the position after it, and its group's restore
+            // gives both the count. By index, as the vector grows.
+            uint32_t saveOpIndex = 0;
             auto addDepthOp = [&](InstanceDrawCall::Type type) {
                 InstanceDrawCall depthOp;
                 depthOp.type = type;
+                if (type == InstanceDrawCall::Type::DepthSave) {
+                    saveOpIndex = uint32_t(instanceDrawCallVector.size());
+                    depthOp.depthGroup.first = uint32_t(depthGroupIndices.size()) + 1;
+                    depthOp.depthGroup.count = 0;
+                }
+                else {
+                    InstanceDrawCall &saveOp = instanceDrawCallVector[saveOpIndex];
+                    saveOp.depthGroup.count = uint32_t(depthGroupIndices.size()) - saveOp.depthGroup.first;
+                    depthOp.depthGroup = saveOp.depthGroup;
+                }
+
                 depthGroupIndices.push_back(uint32_t(instanceDrawCallVector.size()));
                 instanceDrawCallVector.push_back(depthOp);
                 renderIndicesVector.push_back(interop::RenderIndices());
@@ -1676,6 +1718,7 @@ namespace RT64 {
         const float originalWidth = p.fbWidth * p.resolutionScale.y;
         const float commonHeight = float(p.targetHeight);
         framebuffer.viewport = RenderViewport(0.0f, 0.0f, wideWidth, commonHeight);
+        framebuffer.resolution = fbParams.resolution;
         
         const interop::float2 halfViewportSize = { framebuffer.viewport.width / 2.0f, framebuffer.viewport.height / 2.0f };
         const interop::float2 halfPixelOffset = { 1.0f / framebuffer.viewport.width, -1.0f / framebuffer.viewport.height };

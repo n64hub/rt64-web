@@ -44,6 +44,9 @@ namespace RT64 {
         resolvedTexture.reset();
         downsampledTexture.reset();
         dummyTexture.reset();
+        savedDepthCopyDescSet.reset();
+        savedDepthFramebuffer.reset();
+        savedDepthTextureView.reset();
         savedDepthTexture.reset();
         textureFramebuffer.reset();
         resolveFramebuffer.reset();
@@ -358,15 +361,21 @@ namespace RT64 {
         markForResolve();
     }
 
-    // A depth group's copies (gEXPushDepth): the caller sets the depth texture back to the layout it draws with.
-    void RenderTarget::saveDepth(RenderWorker *worker) {
+    void RenderTarget::setupSavedDepth(RenderWorker *worker) {
         assert(worker != nullptr);
-        assert(texture != nullptr);
 
         if (savedDepthTexture == nullptr) {
             savedDepthTexture = worker->device->createTexture(RenderTextureDesc::DepthTarget(width, height, format, multisampling));
             savedDepthTexture->setName("Render Target Saved Depth #" + std::to_string(addressForName));
         }
+    }
+
+    // A depth group's copies (gEXPushDepth): the caller sets the depth texture back to the layout it draws with.
+    void RenderTarget::saveDepth(RenderWorker *worker) {
+        assert(worker != nullptr);
+        assert(texture != nullptr);
+
+        setupSavedDepth(worker);
 
         RenderTextureBarrier copyBarriers[] = {
             RenderTextureBarrier(texture.get(), RenderTextureLayout::COPY_SOURCE),
@@ -392,6 +401,69 @@ namespace RT64 {
 
         worker->commandList->barriers(RenderBarrierStage::COPY, copyBarriers, uint32_t(std::size(copyBarriers)));
         worker->commandList->copyTexture(texture.get(), savedDepthTexture.get());
+    }
+
+    // A depth group's copy that only touches where the group's own triangles land, instead of saveDepth()'s and
+    // restoreDepth()'s copy of the whole target, which at a high resolution costs a frame its pace once a scene has dozens
+    // of groups. Sets up the copy from the target to the saved depth, or back, and leaves the caller to draw the group's
+    // triangles with push constants DepthGroupCopyCB and the viewport given, the one the group's own draws use. False if
+    // there's no pipeline for it or nothing saved to restore: the caller then copies the whole target. A copy saved this
+    // way is only right where the same triangles restore it.
+    bool RenderTarget::beginDepthGroupCopy(RenderWorker *worker, bool save, const RenderViewport &viewport, const ShaderLibrary *shaderLibrary) {
+        assert(worker != nullptr);
+        assert(texture != nullptr);
+        assert(shaderLibrary != nullptr);
+
+        const bool usesMSAA = (multisampling.sampleCount > 1);
+        const ShaderRecord &shaderRecord = usesMSAA ? shaderLibrary->depthGroupCopyMS : shaderLibrary->depthGroupCopy;
+        if ((shaderRecord.pipeline == nullptr) || (!save && (savedDepthTexture == nullptr))) {
+            return false;
+        }
+
+        setupSavedDepth(worker);
+        setupDepthFramebuffer(worker);
+
+        if (savedDepthTextureView == nullptr) {
+            savedDepthTextureView = savedDepthTexture->createTextureView(RenderTextureViewDesc::Texture2D(format));
+        }
+
+        if (savedDepthFramebuffer == nullptr) {
+            const RenderTexture *colorTexture = dummyTexture.get();
+            savedDepthFramebuffer = worker->device->createFramebuffer(RenderFramebufferDesc(&colorTexture, 1, savedDepthTexture.get()));
+        }
+
+        if (targetCopyDescSet == nullptr) {
+            targetCopyDescSet = std::make_unique<RenderTargetCopyDescriptorSet>(worker->device);
+            targetCopyDescSet->setTexture(targetCopyDescSet->gInput, texture.get(), RenderTextureLayout::SHADER_READ, textureView.get());
+        }
+
+        if (savedDepthCopyDescSet == nullptr) {
+            savedDepthCopyDescSet = std::make_unique<RenderTargetCopyDescriptorSet>(worker->device);
+            savedDepthCopyDescSet->setTexture(savedDepthCopyDescSet->gInput, savedDepthTexture.get(), RenderTextureLayout::SHADER_READ, savedDepthTextureView.get());
+        }
+
+        RenderTexture *srcTexture = save ? texture.get() : savedDepthTexture.get();
+        RenderTexture *dstTexture = save ? savedDepthTexture.get() : texture.get();
+        RenderTextureBarrier copyBarriers[] = {
+            RenderTextureBarrier(srcTexture, RenderTextureLayout::SHADER_READ),
+            RenderTextureBarrier(dstTexture, RenderTextureLayout::DEPTH_WRITE),
+            RenderTextureBarrier(dummyTexture.get(), RenderTextureLayout::COLOR_WRITE)
+        };
+
+        worker->commandList->barriers(RenderBarrierStage::GRAPHICS, copyBarriers, uint32_t(std::size(copyBarriers)));
+        worker->commandList->setFramebuffer(save ? savedDepthFramebuffer.get() : textureFramebuffer.get());
+
+        // The draws' own viewport over the whole depth range, and the whole target for a scissor: the copy may cover more
+        // than the group's draws did, never less.
+        RenderViewport copyViewport = viewport;
+        copyViewport.minDepth = 0.0f;
+        copyViewport.maxDepth = 1.0f;
+        worker->commandList->setViewports(copyViewport);
+        worker->commandList->setScissors(RenderRect(0, 0, int32_t(width), int32_t(height)));
+        worker->commandList->setPipeline(shaderRecord.pipeline.get());
+        worker->commandList->setGraphicsPipelineLayout(shaderRecord.pipelineLayout.get());
+        worker->commandList->setGraphicsDescriptorSet(save ? targetCopyDescSet->get() : savedDepthCopyDescSet->get(), 0);
+        return true;
     }
 
     void RenderTarget::clearDepthTarget(RenderWorker *worker) {

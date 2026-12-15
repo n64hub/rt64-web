@@ -47,6 +47,8 @@ namespace RT64 {
         ShaderRecord rspVertexTestZ;
         ShaderRecord rspVertexTestZMS;
         ShaderRecord rspWorld;
+        ShaderRecord depthGroupCopy;
+        ShaderRecord depthGroupCopyMS;
         ShaderRecord rtCopyColorToDepth;
         ShaderRecord rtCopyDepthToColor;
         ShaderRecord rtCopyColorToDepthMS;

@@ -75,6 +75,13 @@ namespace RT64 {
             } clearRect;
 
             interop::RSPVertexTestZCB vertexTestZ;
+
+            // A depth group's save or restore: where its calls are in the scene's instance indices, count of them from
+            // first, so that the copy covers only where they draw (FramebufferRenderer::submitRasterScene()).
+            struct {
+                uint32_t first;
+                uint32_t count;
+            } depthGroup;
         };
 
         InstanceDrawCall() {

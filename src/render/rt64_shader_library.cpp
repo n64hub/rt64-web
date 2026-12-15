@@ -8,6 +8,7 @@
 #include "rt64_vertex_processor.h"
 
 #include "common/rt64_common.h"
+#include "shared/rt64_depth_group_copy.h"
 #include "shared/rt64_render_target_copy.h"
 #include "shared/rt64_rsp_vertex_test_z.h"
 
@@ -43,6 +44,8 @@
 #   include "shaders/RtCopyDepthToColor2XPS.hlsl.wgsl.h"
 #   include "shaders/RtCopyDepthToColor4XPS.hlsl.wgsl.h"
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.wgsl.h"
+#   include "shaders/DepthGroupCopyPS.hlsl.wgsl.h"
+#   include "shaders/DepthGroupCopyPSMS.hlsl.wgsl.h"
 #   include "shaders/TextureCopyPS.hlsl.wgsl.h"
 #   include "shaders/TextureDecodeCS.hlsl.wgsl.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.wgsl.h"
@@ -52,6 +55,7 @@
 #   include "shaders/VideoInterfacePSPixel.hlsl.wgsl.h"
 #   include "shaders/FullScreenVS.hlsl.wgsl.h"
 #   include "shaders/Im3DVS.hlsl.wgsl.h"
+#   include "shaders/DepthGroupCopyVS.hlsl.wgsl.h"
 #   include "shaders/ComposePS.hlsl.wgsl.h"
 #   include "shaders/DebugPS.hlsl.wgsl.h"
 #   include "shaders/Im3DPS.hlsl.wgsl.h"
@@ -88,6 +92,8 @@
 #   include "shaders/RtCopyDepthToColor2XPS.hlsl.spirv.h"
 #   include "shaders/RtCopyDepthToColor4XPS.hlsl.spirv.h"
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.spirv.h"
+#   include "shaders/DepthGroupCopyPS.hlsl.spirv.h"
+#   include "shaders/DepthGroupCopyPSMS.hlsl.spirv.h"
 #   include "shaders/TextureCopyPS.hlsl.spirv.h"
 #   include "shaders/TextureDecodeCS.hlsl.spirv.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.spirv.h"
@@ -97,6 +103,7 @@
 #   include "shaders/VideoInterfacePSPixel.hlsl.spirv.h"
 #   include "shaders/FullScreenVS.hlsl.spirv.h"
 #   include "shaders/Im3DVS.hlsl.spirv.h"
+#   include "shaders/DepthGroupCopyVS.hlsl.spirv.h"
 #   include "shaders/ComposePS.hlsl.spirv.h"
 #   include "shaders/DebugPS.hlsl.spirv.h"
 #   include "shaders/DebugPSPerDraw.hlsl.spirv.h"
@@ -136,6 +143,8 @@
 #   include "shaders/RtCopyDepthToColor2XPS.hlsl.dxil.h"
 #   include "shaders/RtCopyDepthToColor4XPS.hlsl.dxil.h"
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.dxil.h"
+#   include "shaders/DepthGroupCopyPS.hlsl.dxil.h"
+#   include "shaders/DepthGroupCopyPSMS.hlsl.dxil.h"
 #   include "shaders/TextureCopyPS.hlsl.dxil.h"
 #   include "shaders/TextureDecodeCS.hlsl.dxil.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.dxil.h"
@@ -145,6 +154,7 @@
 #   include "shaders/VideoInterfacePSPixel.hlsl.dxil.h"
 #   include "shaders/FullScreenVS.hlsl.dxil.h"
 #   include "shaders/Im3DVS.hlsl.dxil.h"
+#   include "shaders/DepthGroupCopyVS.hlsl.dxil.h"
 #   include "shaders/ComposePS.hlsl.dxil.h"
 #   include "shaders/DebugPS.hlsl.dxil.h"
 #   include "shaders/Im3DPS.hlsl.dxil.h"
@@ -181,6 +191,8 @@
 #   include "shaders/RtCopyDepthToColor2XPS.hlsl.metal.h"
 #   include "shaders/RtCopyDepthToColor4XPS.hlsl.metal.h"
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.metal.h"
+#   include "shaders/DepthGroupCopyPS.hlsl.metal.h"
+#   include "shaders/DepthGroupCopyPSMS.hlsl.metal.h"
 #   include "shaders/TextureCopyPS.hlsl.metal.h"
 #   include "shaders/TextureDecodeCS.hlsl.metal.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.metal.h"
@@ -190,6 +202,7 @@
 #   include "shaders/VideoInterfacePSPixel.hlsl.metal.h"
 #   include "shaders/FullScreenVS.hlsl.metal.h"
 #   include "shaders/Im3DVS.hlsl.metal.h"
+#   include "shaders/DepthGroupCopyVS.hlsl.metal.h"
 #   include "shaders/ComposePS.hlsl.metal.h"
 #   include "shaders/DebugPS.hlsl.metal.h"
 #   include "shaders/Im3DPS.hlsl.metal.h"
@@ -924,6 +937,53 @@ namespace RT64 {
                 pipelineDesc.pixelShader = colorToDepthMSShader.get();
                 pipelineDesc.multisampling = multisampling;
                 rtCopyColorToDepthMS.pipeline = device->createGraphicsPipeline(pipelineDesc);
+            }
+        }
+
+        // Copy a depth group's depth where its own triangles land (RenderTarget::copyDepthGroup): the group's calls are
+        // drawn again with their own positions, and each sample they cover takes the depth of the input at that sample.
+        {
+            static const RenderInputSlot DepthGroupCopyInputSlots[1] = {
+                RenderInputSlot(0, RenderFormatSize(RenderFormat::R32G32B32A32_FLOAT))
+            };
+
+            static const RenderInputElement DepthGroupCopyInputElements[1] = {
+                RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32B32A32_FLOAT, 0, 0)
+            };
+
+            RenderTargetCopyDescriptorSet descriptorSet;
+            layoutBuilder.begin();
+            layoutBuilder.addDescriptorSet(descriptorSet);
+            layoutBuilder.addPushConstant(0, 0, sizeof(interop::DepthGroupCopyCB), RenderShaderStageFlag::VERTEX);
+            layoutBuilder.end();
+            depthGroupCopy.pipelineLayout = layoutBuilder.create(device);
+            depthGroupCopyMS.pipelineLayout = layoutBuilder.create(device);
+
+            std::unique_ptr<RenderShader> vertexShader = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyVS, "VSMain", shaderFormat));
+            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyPS, "PSMain", shaderFormat));
+            RenderGraphicsPipelineDesc pipelineDesc;
+            pipelineDesc.inputSlots = DepthGroupCopyInputSlots;
+            pipelineDesc.inputSlotsCount = uint32_t(std::size(DepthGroupCopyInputSlots));
+            pipelineDesc.inputElements = DepthGroupCopyInputElements;
+            pipelineDesc.inputElementsCount = uint32_t(std::size(DepthGroupCopyInputElements));
+            pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+            pipelineDesc.renderTargetFormat[0] = RenderTarget::colorBufferFormat(usesHDR);
+            pipelineDesc.renderTargetCount = 1;
+            pipelineDesc.depthEnabled = true;
+            pipelineDesc.depthFunction = RenderComparisonFunction::ALWAYS;
+            pipelineDesc.depthWriteEnabled = true;
+            pipelineDesc.depthTargetFormat = RenderTarget::depthBufferFormat();
+            pipelineDesc.vertexShader = vertexShader.get();
+            pipelineDesc.pipelineLayout = depthGroupCopy.pipelineLayout.get();
+            pipelineDesc.pixelShader = pixelShader.get();
+            depthGroupCopy.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+            if (multisampling.sampleCount > RenderSampleCount::COUNT_1) {
+                std::unique_ptr<RenderShader> pixelShaderMS = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyPSMS, "PSMain", shaderFormat));
+                pipelineDesc.pipelineLayout = depthGroupCopyMS.pipelineLayout.get();
+                pipelineDesc.pixelShader = pixelShaderMS.get();
+                pipelineDesc.multisampling = multisampling;
+                depthGroupCopyMS.pipeline = device->createGraphicsPipeline(pipelineDesc);
             }
         }
 
