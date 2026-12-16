@@ -52,6 +52,11 @@ namespace interop {
 };
 
 namespace RT64 {
+    // How much nearer a depth group's call that compares depth and writes none draws (InstanceDrawCall::triangles.
+    // groupNearer): its depth times this, 2^-16 of it nearer, many times a float depth's precision (2^-24 of it) and
+    // far less than a decal's tolerance.
+    static const float GroupNearerScale = 1.0f - 1.0f / 65536.0f;
+
     // Helper functions.
     
     RenderRect convertFixedRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbWidth, float aspectRatioScale, float extOriginPercentage, int32_t horizontalMisalignment, uint16_t leftOrigin, uint16_t rightOrigin) {
@@ -725,6 +730,22 @@ namespace RT64 {
 
                 worker->commandList->setGraphicsPushConstants(0, &rasterParams);
 
+                // A depth group's call drawn a hair nearer (InstanceDrawCall::triangles.groupNearer): its depth range
+                // scaled towards the near end, which moves a depth by the same fraction of itself wherever it is, as a
+                // float depth's precision does.
+                if (triangles.groupNearer) {
+                    RenderViewport nearerViewport = framebuffer.viewport;
+#               if RT64_EXACT_PRIM_DEPTH
+                    if (triangles.primDepth >= 0.0f) {
+                        nearerViewport.minDepth = triangles.primDepth;
+                        nearerViewport.maxDepth = triangles.primDepth;
+                    }
+#               endif
+                    nearerViewport.minDepth *= GroupNearerScale;
+                    nearerViewport.maxDepth *= GroupNearerScale;
+                    worker->commandList->setViewports(nearerViewport);
+                }
+
                 drawCallTriangles(drawCall);
 
                 // Simulate dither noise.
@@ -741,6 +762,13 @@ namespace RT64 {
 
                     drawCallTriangles(drawCall);
                     previousPipeline = nullptr;
+                }
+
+                if (triangles.groupNearer) {
+                    worker->commandList->setViewports(framebuffer.viewport);
+#               if RT64_EXACT_PRIM_DEPTH
+                    previousPrimDepth = -1.0f;
+#               endif
                 }
 
                 break;
@@ -1647,10 +1675,32 @@ namespace RT64 {
                 renderIndicesVector.push_back(interop::RenderIndices());
             };
 
+            // A group's call that compares depth and writes none draws a hair nearer: a see-through model's colour,
+            // drawn with its own material over the group's depth pre-pass of it, passes on the surface the pre-pass
+            // wrote and nowhere behind it, as a decal (ZMODE_DEC) would, without reading the depth buffer as a texture,
+            // which the depth buffer leaves its layout for and goes back from at a cost for every group.
+            auto nearerInGroup = [&](InstanceDrawCall &call) {
+                switch (call.type) {
+                case InstanceDrawCall::Type::IndexedTriangles:
+                case InstanceDrawCall::Type::RawTriangles:
+                case InstanceDrawCall::Type::RegularRect: {
+                    const interop::OtherMode otherMode = call.triangles.shaderDesc.otherMode;
+                    call.triangles.groupNearer = otherMode.zCmp() && !otherMode.zUpd() && (otherMode.zMode() != ZMODE_DEC);
+                    break;
+                }
+                default:
+                    break;
+                }
+            };
+
             depthGroupIndices.clear();
             int group = 0;
             for (uint32_t i : scene.instanceIndices) {
                 const int callGroup = groupOf(i);
+                if (callGroup != 0) {
+                    nearerInGroup(instanceDrawCallVector[i]);
+                }
+
                 if (callGroup != group) {
                     if (group != 0) {
                         addDepthOp(InstanceDrawCall::Type::DepthRestore);
@@ -1992,6 +2042,7 @@ namespace RT64 {
                         
                         triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
+                        triangles.groupNearer = false;
                         triangles.postBlendDitherNoise = false;
 
                         float invRatioScale = 1.0f / aspectRatioScale;

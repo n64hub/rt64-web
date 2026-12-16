@@ -69,6 +69,11 @@ namespace RT64 {
                 uint32_t indexStart;
                 uint32_t faceCount;
                 bool vertexTestZ : 1;
+
+                // A call in a depth group that compares depth and writes none draws a hair nearer (GroupNearerScale in
+                // FramebufferRenderer::submitRasterScene()), so that it passes where its group wrote the same surface's
+                // depth before it.
+                bool groupNearer : 1;
                 bool postBlendDitherNoise : 1;
                 bool postBlendDitherNoiseNegative : 1;
             } triangles;

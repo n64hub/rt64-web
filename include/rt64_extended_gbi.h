@@ -520,7 +520,9 @@ typedef union {
 // What is drawn between gEXPushDepth and gEXPopDepth tests and writes depth as usual among itself, but the depth
 // buffer after gEXPopDepth is what it was at gEXPushDepth: a see-through model drawn as a depth pre-pass and then its
 // colour where that depth is its nearest gets one blend a pixel, and what is drawn after it still sees through it as
-// the console draws it. Groups don't nest: only the outermost pair counts.
+// the console draws it. Groups don't nest: only the outermost pair counts. In a group, what compares depth and writes
+// none draws a hair nearer, so the model's colour drawn with its own see-through material over the pre-pass passes on
+// the surface the pre-pass wrote and nowhere behind it, as a decal would, without the depth buffer read as a texture.
 #define gEXPushDepth(cmd) \
     G_EX_COMMAND1(cmd, \
         PARAM(RT64_EXTENDED_OPCODE, 8, 24) | PARAM(G_EX_PUSHDEPTH_V1, 24, 0), \
