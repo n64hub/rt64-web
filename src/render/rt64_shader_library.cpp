@@ -940,7 +940,7 @@ namespace RT64 {
             }
         }
 
-        // Copy a depth group's depth where its own triangles land (RenderTarget::copyDepthGroup): the group's calls are
+        // Copy a depth group's depth where its own triangles land (RenderTarget::beginDepthGroupCopy()): the group's calls are
         // drawn again with their own positions, and each sample they cover takes the depth of the input at that sample.
         {
             static const RenderInputSlot DepthGroupCopyInputSlots[1] = {

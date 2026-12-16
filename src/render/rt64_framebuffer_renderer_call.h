@@ -15,6 +15,14 @@
 
 namespace RT64 {
     struct InstanceDrawCall {
+        // How a depth group's save or restore copies: the whole target, where the group's own triangles land, or not at
+        // all (a save whose run's first save already copied where the group draws).
+        enum class DepthGroupCopy : uint32_t {
+            Whole,
+            Triangles,
+            None
+        };
+
         enum class Type {
             Unknown,
             Raytracing,
@@ -77,10 +85,12 @@ namespace RT64 {
             interop::RSPVertexTestZCB vertexTestZ;
 
             // A depth group's save or restore: where its calls are in the scene's instance indices, count of them from
-            // first, so that the copy covers only where they draw (FramebufferRenderer::submitRasterScene()).
+            // first, and which copy it makes (FramebufferRenderer::submitRasterScene()). A save that begins a run of
+            // groups covers every group in the run, and the run's other saves copy nothing.
             struct {
                 uint32_t first;
                 uint32_t count;
+                DepthGroupCopy copy;
             } depthGroup;
         };
 

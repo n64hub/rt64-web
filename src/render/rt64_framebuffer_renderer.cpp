@@ -794,16 +794,14 @@ namespace RT64 {
                 }
 
                 // Copying the whole target costs a frame its pace at a high resolution once a scene has dozens of groups,
-                // so the copy draws the group's own triangles again and only covers where they land. Save and restore
-                // decide the same from the same calls. A group with any other call, or one whose indices a compute
-                // shader writes later in the scene (vertexTestZ), copies the whole target.
-                const bool save = (drawCall.type == InstanceDrawCall::Type::DepthSave);
-                bool copyByTriangles = (drawCall.depthGroup.count > 0);
-                for (uint32_t c = 0; copyByTriangles && (c < drawCall.depthGroup.count); c++) {
-                    const InstanceDrawCall &groupCall = instanceDrawCallVector[rasterScene.instanceIndices[drawCall.depthGroup.first + c]];
-                    copyByTriangles = (groupCall.type == InstanceDrawCall::Type::IndexedTriangles) && !groupCall.triangles.vertexTestZ;
+                // so the copy draws the group's own triangles again and only covers where they land, and a run of groups
+                // shares one save (which copy each op makes: addDepthGroups in FramebufferRenderer::addFramebuffer()).
+                if (drawCall.depthGroup.copy == InstanceDrawCall::DepthGroupCopy::None) {
+                    break;
                 }
 
+                const bool save = (drawCall.type == InstanceDrawCall::Type::DepthSave);
+                const bool copyByTriangles = (drawCall.depthGroup.copy == InstanceDrawCall::DepthGroupCopy::Triangles);
                 if (copyByTriangles && fbStorage->depthTarget->beginDepthGroupCopy(worker, save, framebuffer.viewport, shaderLibrary)) {
                     worker->commandList->setVertexBuffers(0, indexedVertexViews.data(), 1, vertexInputSlots.data());
                     worker->commandList->setIndexBuffer(&indexBufferView);
@@ -812,7 +810,13 @@ namespace RT64 {
                     copyCB.resolution = framebuffer.resolution;
                     copyCB.padding = { 0.0f, 0.0f };
                     for (uint32_t c = 0; c < drawCall.depthGroup.count; c++) {
+                        // A run's save also passes the ops between its groups and the calls there, which keep depth: it
+                        // draws only the indexed ones its index buffer holds, and those only copy more than it needs.
                         const InstanceDrawCall &groupCall = instanceDrawCallVector[rasterScene.instanceIndices[drawCall.depthGroup.first + c]];
+                        if ((groupCall.type != InstanceDrawCall::Type::IndexedTriangles) || groupCall.triangles.vertexTestZ) {
+                            continue;
+                        }
+
                         copyCB.screenScale = groupCall.triangles.screenScale;
                         copyCB.screenOffset = groupCall.triangles.screenOffset;
                         worker->commandList->setGraphicsPushConstants(0, &copyCB);
@@ -1630,6 +1634,7 @@ namespace RT64 {
                     saveOpIndex = uint32_t(instanceDrawCallVector.size());
                     depthOp.depthGroup.first = uint32_t(depthGroupIndices.size()) + 1;
                     depthOp.depthGroup.count = 0;
+                    depthOp.depthGroup.copy = InstanceDrawCall::DepthGroupCopy::Whole;
                 }
                 else {
                     InstanceDrawCall &saveOp = instanceDrawCallVector[saveOpIndex];
@@ -1666,6 +1671,65 @@ namespace RT64 {
             }
 
             scene.instanceIndices.swap(depthGroupIndices);
+
+            // Which copy each op makes. A copy by triangles draws the group's own calls again and covers only where they
+            // land. A group with any other call, or one whose indices a compute shader writes later in the scene
+            // (vertexTestZ), copies the whole target.
+            //
+            // A save still reads the whole depth target as a texture, which at a high resolution costs about as much as
+            // copying it, so one save serves a run of groups. After a group's restore the depth buffer is what it was at
+            // its save, so if nothing until the next group's save writes depth, it is still what the run's first save
+            // read. That save covers every group in the run, and the others copy nothing. The run ends at a call that may
+            // write depth, and at a group that copies the whole target, which overwrites the saved copy.
+            const std::vector<uint32_t> &sceneIndices = scene.instanceIndices;
+            auto copiesByTriangles = [&](const InstanceDrawCall &depthOp) {
+                bool byTriangles = (depthOp.depthGroup.count > 0);
+                for (uint32_t c = 0; byTriangles && (c < depthOp.depthGroup.count); c++) {
+                    const InstanceDrawCall &groupCall = instanceDrawCallVector[sceneIndices[depthOp.depthGroup.first + c]];
+                    byTriangles = (groupCall.type == InstanceDrawCall::Type::IndexedTriangles) && !groupCall.triangles.vertexTestZ;
+                }
+
+                return byTriangles;
+            };
+
+            auto keepsDepth = [&](const InstanceDrawCall &call) {
+                switch (call.type) {
+                case InstanceDrawCall::Type::IndexedTriangles:
+                case InstanceDrawCall::Type::RawTriangles:
+                case InstanceDrawCall::Type::RegularRect:
+                    return !call.triangles.shaderDesc.otherMode.zUpd() && (call.triangles.decalMarkPipeline == nullptr);
+                default:
+                    return false;
+                }
+            };
+
+            uint32_t runSaveIndex = 0;
+            bool runOpen = false;
+            for (uint32_t i : sceneIndices) {
+                InstanceDrawCall &call = instanceDrawCallVector[i];
+                if (call.type == InstanceDrawCall::Type::DepthSave) {
+                    const bool byTriangles = copiesByTriangles(call);
+                    if (byTriangles && runOpen) {
+                        InstanceDrawCall &runSave = instanceDrawCallVector[runSaveIndex];
+                        runSave.depthGroup.count = call.depthGroup.first + call.depthGroup.count - runSave.depthGroup.first;
+                        call.depthGroup.copy = InstanceDrawCall::DepthGroupCopy::None;
+                    }
+                    else {
+                        call.depthGroup.copy = byTriangles ? InstanceDrawCall::DepthGroupCopy::Triangles : InstanceDrawCall::DepthGroupCopy::Whole;
+                        runSaveIndex = i;
+                    }
+
+                    runOpen = false;
+                }
+                else if (call.type == InstanceDrawCall::Type::DepthRestore) {
+                    const bool byTriangles = copiesByTriangles(call);
+                    call.depthGroup.copy = byTriangles ? InstanceDrawCall::DepthGroupCopy::Triangles : InstanceDrawCall::DepthGroupCopy::Whole;
+                    runOpen = byTriangles;
+                }
+                else if (runOpen && !keepsDepth(call)) {
+                    runOpen = false;
+                }
+            }
         };
 
         auto checkRasterScene = [&](RasterScene &rasterScene) {
