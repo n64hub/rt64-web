@@ -770,8 +770,9 @@ namespace RT64 {
     // is. Each of a rect's
     // edges is drawn between where it was and where it is, its texcoords at its upper left, so it meets the strip above
     // in every frame between and leaves no row of what is behind it showing. One still unpaired pairs with the nearest,
-    // less than its longer side away, that drew the same textures at another scale with the same texels at its corners,
-    // within a texel: a sprite the game grows or shrinks as it moves it (Mario Golf's Play Modes wheel, each mode's
+    // its centre less than its longer side away, that drew the same textures at another scale with the same texels at
+    // its corners, within a texel and a pixel's texels of each: a sprite the game grows or shrinks as it moves it, or a
+    // picture it zooms (Mario Golf's Play Modes wheel, each mode's
     // icon drawn in two strips at a scale of its own as the wheel turns), each of whose edges is drawn between where it
     // was and where it is, its texture stretched across it as the game stretches it. Left unpaired, its strips slid in
     // the game frames whose scale stayed and stepped in the rest, off the pace of the wheel. A rect that changed
@@ -779,7 +780,8 @@ namespace RT64 {
     // drew them, before the enhancement that moves an edge within a pixel of the scissor's onto it (rect.fixRectLR): it
     // grows or shrinks a rect by a pixel in the frames its edge passes the scissor's, and a glyph that changed size
     // there paired with its shadow, the same glyph drawn a pixel aside, so the frames between drew the line a pixel to
-    // the side. One still unpaired that meets rects of its picture which moved alike moves with them, and last, a
+    // the side. One still unpaired that meets rects of its picture which moved alike moves with them, its edges across
+    // the one it shares moving as theirs do, and last, a
     // strip still unpaired that the frame before drew nothing of slides with the strip of its panorama it adjoins
     // (both below). A rect's edge that came onto the scissor's from inside it, where the game cuts it as
     // the panorama moves on, is held there in the frames between, its texels moving with its other edge, as at an edge
@@ -912,12 +914,23 @@ namespace RT64 {
             return (float(a.x) == float(b.x)) && (float(a.y) == float(b.y)) && (float(a.z) == float(b.z)) && (float(a.w) == float(b.w));
         };
 
+        // A tile's addressing on one axis as it samples: with a mask of 0 the RDP clamps whatever the clamp bit says
+        // (the stored tile has it set then) and mirrors nothing, so the mirror bit is left out. Mario Party 3's message
+        // boxes set it on the frame a box grows a strip and not on the frame before: its strips went unpaired, and the
+        // frame between drew the box opened to the new frame's size, held for a present as the game's frame came.
+        auto sampledAddressing = [](int cm, int mask) {
+            return (mask == 0) ? G_TX_CLAMP : cm;
+        };
+
         // The same textures, whatever the rect's size and scale; a tile copy's by what it holds, not by its ID, and a raw
         // TMEM tile's by what its texcoords sample of TMEM where it has that hash (DrawCallTile::sampledHash). Each call's
         // tiles are its own frame's: aData's for a, bData's for b (sameTiles() is a rect of this frame against one of the
         // frame before, sameLookNow() two of this frame). Two of this frame looked up as one of each read b's tiles past
         // the end of the frame before's when this frame had more: Excitebike 64's Canyon Chasm at 4K and 120 Hz crashed
-        // there 15 s into its race in one run in six, and the game froze behind the crash.
+        // there 15 s into its race in one run in six, and the game froze behind the crash. The fields the RDP doesn't
+        // read for them are left out: the mirror bit (sampledAddressing), and the palette but for a 4-bit texture (an
+        // 8-bit one indexes the whole TLUT, a wider one none). Mario Party 3's title picture, 32-bit, sets palette 1 on
+        // the frame it starts zooming in and 0 before.
         auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
             if (a.tileCount != b.tileCount) {
                 return false;
@@ -944,8 +957,10 @@ namespace RT64 {
                 const interop::RDPTile &ta = aData.rdpTiles[a.tileIndex + t];
                 const interop::RDPTile &tb = bData.rdpTiles[b.tileIndex + t];
                 if (!sameTexels ||
-                    (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (ta.palette != tb.palette) || (ta.masks != tb.masks) || (ta.maskt != tb.maskt) ||
-                    (ta.cms != tb.cms) || (ta.cmt != tb.cmt) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
+                    (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || ((ta.siz == G_IM_SIZ_4b) && (ta.palette != tb.palette)) ||
+                    (ta.masks != tb.masks) || (ta.maskt != tb.maskt) ||
+                    (sampledAddressing(ta.cms, ta.masks) != sampledAddressing(tb.cms, tb.masks)) ||
+                    (sampledAddressing(ta.cmt, ta.maskt) != sampledAddressing(tb.cmt, tb.maskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
                     (ta.uls != tb.uls) || (ta.ult != tb.ult) || (ta.lrs != tb.lrs) || (ta.lrt != tb.lrt))
                 {
                     return false;
@@ -1110,6 +1125,35 @@ namespace RT64 {
             return fabsf((bAt - aAt) - (float(edgeMove) / 4.0f)) <= 0.25f;
         };
 
+        // A rect the game cuts shorter or longer at one edge, the other where it was and its texels where they were
+        // (where its texture's texel 0 falls, within a quarter pixel), at the same scale: a strip of a picture the game
+        // splits into strips differently from one frame to the next. Mario Party 3's message boxes draw their
+        // background as strips 17, 17 and 8 rows high on one frame and 16, 2, 15, 2 and 7 on the next, the box itself
+        // still: the top strip paired with the one at its place a row taller, and the frame between drew it half a row
+        // taller with its texcoords at its corners as this frame has them, its texture stretched, a row of the box's
+        // edge showing as ticks along its top. It is cut as a strip held at the scissor is (cutAt), its texels kept a
+        // pixel, but they stay with its held edge.
+        auto anchoredAt = [&](const RectCall &a, const RectCall &b, bool vertical) {
+            const DrawCall &ca = *a.call;
+            const DrawCall &cb = *b.call;
+            const int32_t ulMove = vertical ? (cb.rect.uly - ca.rect.uly) : (cb.rect.ulx - ca.rect.ulx);
+            const int32_t lrMove = vertical ? (cb.rect.lry - ca.rect.lry) : (cb.rect.lrx - ca.rect.lrx);
+            if ((ulMove == 0) == (lrMove == 0)) {
+                return false;
+            }
+
+            const float aScale = float(vertical ? ca.rectDtdy : ca.rectDsdx) / 1024.0f;
+            const float bScale = float(vertical ? cb.rectDtdy : cb.rectDsdx) / 1024.0f;
+            if ((aScale == 0.0f) || (aScale != bScale)) {
+                return false;
+            }
+
+            const uint32_t axis = vertical ? 1 : 0;
+            const float aAt = (float(vertical ? ca.rect.uly : ca.rect.ulx) / 4.0f) - (curData.triTcFloats[a.rawVertex * 2 + axis] / aScale);
+            const float bAt = (float(vertical ? cb.rect.uly : cb.rect.ulx) / 4.0f) - (prevData.triTcFloats[b.rawVertex * 2 + axis] / bScale);
+            return fabsf(bAt - aAt) <= 0.25f;
+        };
+
         // Each way, in quarter pixels, its edges stayed, moved together less than its side, one stayed and the other
         // moved less than a quarter of its side, or both moved the same way less than its side and a pixel apart at
         // most: a strip of a sprite drawn in strips, each edge put on a whole pixel as the sprite moves by fractions of
@@ -1186,21 +1230,24 @@ namespace RT64 {
         };
 
         // The same texels at its corners, within a texel each way: the least and most texcoord over its vertices
-        // (cornerTexcoords). Or, with either, the same at one of the two each way: the same glyph of a font page, a pixel
-        // wider or narrower as the game rounds where it lands or cut at one edge, where another glyph of the page
-        // differs at both. With atScale, within a texel, or within what a pixel of one rect and a pixel of the other
-        // span at their scales, if more: a rect drawn from the start of its texture at a scale that fits the texture to
-        // it is narrower or wider than that fit by less than a pixel, as the game rounds both of its edges to whole
-        // pixels, so its far corner is less than a pixel's texels off the texture's end, either way, in each frame. A
-        // rect drawn smaller than its texture spans more than a texel in a pixel. That pixel is the rounding of its edges,
-        // so at another scale its corners are compared without the row a top inside a pixel adds (cornerTexcoords): that
-        // row is itself a pixel's texels, there in one frame and not the next as a zooming rect's top moves between a
-        // quarter pixel and a whole one, and with it a strip's corners were off by up to a pixel's texels of each scale
-        // and one more. Mario Party 2 draws its result banners (GOAL, MISS!) as strips of a picture that grows and
-        // shrinks every game frame, and a strip whose top had just come onto a quarter pixel (from 1268 to 1383 in
-        // 1024ths of a texel a pixel) ended 2.94 texels from its end the frame before, beyond the 2.59 its pixels span:
-        // those strips went unpaired, and the frames between drew them where the game put them while the strips beside
-        // them grew, the banner torn into bands. Without the row the same strips were 1.72 texels off at most.
+        // (cornerTexcoords). Or, with either, the same at one of the two each way: the same glyph of a font page, a
+        // pixel wider or narrower as the game rounds where it lands or cut at one edge, where another glyph of the page
+        // differs at both. With atScale, within a texel and what a pixel of one rect and a pixel of the other span at
+        // their scales: a rect drawn from the start of its texture at a scale that fits the texture to it is narrower
+        // or wider than that fit by less than a pixel, as the game rounds both of its edges to whole pixels, so its far
+        // corner is less than a pixel's texels off the texture's end, either way, in each frame. A rect drawn smaller
+        // than its texture spans more than a texel in a pixel. The texel more: Mario Party 3's title picture zooms in
+        // as 60 strips of one texture, 211 pixels wide at 1.39 texels a pixel and then 590 at 0.49, ending a texel past
+        // the texture's 292 and then a texel short of it, 2.03 texels apart. That pixel is the rounding of its edges,
+        // so at another scale its corners are compared without the row a top inside a pixel adds (cornerTexcoords):
+        // that row is itself a pixel's texels, there in one frame and not the next as a zooming rect's top moves
+        // between a quarter pixel and a whole one, and with it a strip's corners were off by up to a pixel's texels of
+        // each scale and one more. Mario Party 2 draws its result banners (GOAL, MISS!) as strips of a picture that
+        // grows and shrinks every game frame, and a strip whose top had just come onto a quarter pixel (from 1268 to
+        // 1383 in 1024ths of a texel a pixel) ended 2.94 texels from its end the frame before, beyond the 2.59 its
+        // pixels span: those strips went unpaired, and the frames between drew them where the game put them while the
+        // strips beside them grew, the banner torn into bands. Without the row the same strips were 1.72 texels off at
+        // most.
         auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false) {
             float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
             cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs, !atScale);
@@ -1211,7 +1258,7 @@ namespace RT64 {
                 if (atScale) {
                     const int32_t aStep = abs(int32_t((axis == 0) ? a.call->rectDsdx : a.call->rectDtdy));
                     const int32_t bStep = abs(int32_t((axis == 0) ? b.call->rectDsdx : b.call->rectDtdy));
-                    within = std::max(within, (aStep + bStep) / 1024.0f);
+                    within = 1.0f + (aStep + bStep) / 1024.0f;
                 }
                 const bool sameMin = (fabsf(aMin - bMin) <= within);
                 const bool sameMax = (fabsf(aMax - bMax) <= within);
@@ -2192,7 +2239,22 @@ namespace RT64 {
         // a little over half its texture's size and zoomed a little every game frame, and a puff a pixel narrower as
         // its edges rounded (35 pixels at 1.86 texels a pixel, then 34 at 1.85) ended 2 texels from where it ended
         // before, more than the texel the corners were held to: those puffs went unpaired, and the frames between drew
-        // them where the game put them while Lakitu and the rest of the clouds slid, sky opening between them.
+        // them where the game put them while Lakitu and the rest of the clouds slid, sky opening between them. Its move
+        // is its centre's, less than the longer side of the larger of the two each way and than half the scissor: a
+        // zoom moves a rect's edges far where its centre stays. Mario Party 3's title picture zooms in from 211 pixels
+        // wide to 590 in a game frame, about its middle, each strip's left edge 189 pixels farther left, more than half
+        // the scissor (withinHalfScissor's test of a rect's corner): its strips went unpaired, and the frame between
+        // drew the picture at its new size, held for a present as the game's frame came.
+        auto centreMovedLess = [](const DrawCall &a, const DrawCall &b) {
+            const int32_t side = std::max(std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly),
+                std::max(b.gameRect.lrx - b.gameRect.ulx, b.gameRect.lry - b.gameRect.uly));
+            const int32_t moveX = abs((a.gameRect.ulx + a.gameRect.lrx) - (b.gameRect.ulx + b.gameRect.lrx)) / 2;
+            const int32_t moveY = abs((a.gameRect.uly + a.gameRect.lry) - (b.gameRect.uly + b.gameRect.lry)) / 2;
+            const int32_t halfX = (a.scissorRect.lrx - a.scissorRect.ulx) / 2;
+            const int32_t halfY = (a.scissorRect.lry - a.scissorRect.uly) / 2;
+            return (moveX < side) && (moveY < side) && (moveX < halfX) && (moveY < halfY);
+        };
+
         thread_local std::vector<bool> curScaled;
         curScaled.assign(curRects.size(), false);
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
@@ -2205,7 +2267,7 @@ namespace RT64 {
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
-                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !movedLess(curCall, prevCall) ||
+                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
                     !sameTiles(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], false, true))
                 {
                     continue;
@@ -2579,8 +2641,10 @@ namespace RT64 {
             // The texels the rect spans in each direction: its size in pixels times its texels a pixel.
             const float spanS = (float(curCall.rect.lrx - curCall.rect.ulx) / 4.0f) * (fabsf(float(curCall.rectDsdx)) / 1024.0f);
             const float spanT = (float(curCall.rect.lry - curCall.rect.uly) / 4.0f) * (fabsf(float(curCall.rectDtdy)) / 1024.0f);
-            const bool cutS = cutAt(curRect, prevRects[found], false);
-            const bool cutT = cutAt(curRect, prevRects[found], true);
+            const bool anchoredS = !cutAt(curRect, prevRects[found], false) && anchoredAt(curRect, prevRects[found], false);
+            const bool anchoredT = !cutAt(curRect, prevRects[found], true) && anchoredAt(curRect, prevRects[found], true);
+            const bool cutS = anchoredS || cutAt(curRect, prevRects[found], false);
+            const bool cutT = anchoredT || cutAt(curRect, prevRects[found], true);
             const int heldS = cutS ? heldEdge(curCall, prevCall, false) : 0;
             const int heldT = cutT ? heldEdge(curCall, prevCall, true) : 0;
             float stepS[8];
@@ -2697,9 +2761,11 @@ namespace RT64 {
             // at the upper left and a scale of a texcoords a pixel give the frame before shifts * (W + dW) / W and its
             // corners 4 * shifts * (t * dW / W + (dM - dU) * a) further on. It takes the place of the step slide on
             // that axis, which it contains. An edge held where it came onto the scissor stays there (above), so the
-            // rect's size changes between by its other edge's move, and its texels move with that edge.
+            // rect's size changes between by its other edge's move, and its texels move with that edge. One cut with its
+            // texels where they were (anchoredAt) keeps them there, dM 0.
             auto cutResize = [&](bool vertical, float &scale, float &corner) {
                 const bool cut = vertical ? cutT : cutS;
+                const bool anchored = vertical ? anchoredT : anchoredS;
                 const int held = vertical ? heldT : heldS;
                 const int32_t curUl = vertical ? curCall.rect.uly : curCall.rect.ulx;
                 const int32_t curLr = vertical ? curCall.rect.lry : curCall.rect.lrx;
@@ -2714,7 +2780,7 @@ namespace RT64 {
                 const float width = float(curLr - curUl) / 4.0f;
                 const float dU = float(ulMove) / 4.0f;
                 const float dW = float(lrMove - ulMove) / 4.0f;
-                const float dM = (held == 1) ? (float(lrMove) / 4.0f) : dU;
+                const float dM = anchored ? 0.0f : ((held == 1) ? (float(lrMove) / 4.0f) : dU);
                 const float perPixel = float(vertical ? curCall.rectDtdy : curCall.rectDsdx) / 1024.0f;
                 const float texcoord = curTc[vertical ? 1 : 0];
                 scale = (width + dW) / width;
@@ -2746,20 +2812,23 @@ namespace RT64 {
         }
 
         // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, each rect it meets
-        // so that has a move (paired, or given one here) having moved that edge by the same amount, and itself the
-        // same amount along it, is a part of the same picture that the game redrew in its place, a hash of its own,
-        // and moves with the rest: left where the game put it, the frames between drew the rects it meets part of a
-        // step from it, and what lies behind showed in the gap. Mario Party's Crazy Cutters shakes its four quadrants
-        // a pixel or two each game frame as it reveals the cut, each quadrant ten strips 12 rows high, and the strips
-        // the crack had just been drawn into paired with nothing, so at 120 Hz a dark line half a row high showed at
-        // their joins. A rect it meets that paired and stayed counts as one that moved by nothing; amounts that differ,
-        // a rect it meets that moved its other edges along that one by another amount, or none that moved, leave it
-        // where the game put it. A rect given a move passes it on to an unpaired one it meets. Its edge on the
-        // scissor's stays there. Only a rect whose texels go on from its own across the edge they share is met so,
-        // one of the same picture: the bottom strips of Crazy Cutters' two lower quadrants, at the same rows when
-        // the quadrants shook alike, met side by side, and the left one, given its move first with its bottom edge
-        // held on the scissor's, outvoted the strip above the right one, which was left where the game put it while
-        // that strip slid: the line again, under the crack, in about one reveal in eight.
+        // so that has a move (paired, or given one here) having moved that edge by the same amount, and itself the same
+        // amount along it, is a part of the same picture that the game redrew in its place, a hash of its own, and
+        // moves with the rest: left where the game put it, the frames between drew the rects it meets part of a step
+        // from it, and what lies behind showed in the gap. Mario Party's Crazy Cutters shakes its four quadrants a
+        // pixel or two each game frame as it reveals the cut, each quadrant ten strips 12 rows high, and the strips the
+        // crack had just been drawn into paired with nothing, so at 120 Hz a dark line half a row high showed at their
+        // joins. Its edges across the one it shares move as that rect's do, so it widens or narrows with a rect the
+        // game scales: Mario Party 3's message boxes open as strips that grow each game frame, a strip a row high
+        // joining the bottom on the frame the box grows tall enough for it, and left where the game put it, that strip
+        // drew a line under the box the frame between drew halfway. A rect it meets that paired and stayed counts as
+        // one that moved by nothing; amounts that differ, or none that moved, leave it where the game put it. A rect
+        // given a move passes it on to an unpaired one it meets. Its edge on the scissor's stays there. Only a rect
+        // whose texels go on from its own across the edge they share is met so, one of the same picture: the bottom
+        // strips of Crazy Cutters' two lower quadrants, at the same rows when the quadrants shook alike, met side by
+        // side, and the left one, given its move first with its bottom edge held on the scissor's, outvoted the strip
+        // above the right one, which was left where the game put it while that strip slid: the line again, under the
+        // crack, in about one reveal in eight.
         if (anyMoved && anyUnpaired) {
             auto moveOfCall = [&](const DrawCall &call) {
                 return (call.callIndex < workloadMap.rectMoves.size()) ? workloadMap.rectMoves[call.callIndex] : hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2838,7 +2907,7 @@ namespace RT64 {
 
                     bool agree = true;
                     size_t votes = 0;
-                    float voteX = 0.0f, voteY = 0.0f;
+                    float vote[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                     for (size_t q = 0; (q < curRects.size()) && agree; q++) {
                         const int side = (q == r) ? 0 : meets(curRects[r], curRects[q]);
                         if ((side == 0) || !hasMove(q)) {
@@ -2846,26 +2915,24 @@ namespace RT64 {
                         }
 
                         const hlslpp::float4 m = moveOfCall(*curRects[q].call);
-                        const bool vertical = (side <= 2);
-                        float x, y;
-                        if (vertical) {
-                            agree = (float(m.x) == float(m.z));
-                            x = float(m.x);
-                            y = (side == 1) ? float(m.y) : float(m.w);
+                        // Its edges across the one they share are the rect's own (meets() wants the same columns or
+                        // rows) and move as that rect's do; the shared edge's move moves its far edge too.
+                        float edges[4];
+                        if (side <= 2) {
+                            const float y = (side == 1) ? float(m.y) : float(m.w);
+                            edges[0] = float(m.x); edges[1] = y; edges[2] = float(m.z); edges[3] = y;
                         }
                         else {
-                            agree = (float(m.y) == float(m.w));
-                            x = (side == 3) ? float(m.x) : float(m.z);
-                            y = float(m.y);
+                            const float x = (side == 3) ? float(m.x) : float(m.z);
+                            edges[0] = x; edges[1] = float(m.y); edges[2] = x; edges[3] = float(m.w);
                         }
 
-                        agree = agree && ((votes == 0) || ((x == voteX) && (y == voteY)));
-                        voteX = x;
-                        voteY = y;
+                        agree = (votes == 0) || ((edges[0] == vote[0]) && (edges[1] == vote[1]) && (edges[2] == vote[2]) && (edges[3] == vote[3]));
+                        std::copy(edges, edges + 4, vote);
                         votes++;
                     }
 
-                    if (!agree || (votes == 0) || ((voteX == 0.0f) && (voteY == 0.0f))) {
+                    if (!agree || (votes == 0) || ((vote[0] == 0.0f) && (vote[1] == 0.0f) && (vote[2] == 0.0f) && (vote[3] == 0.0f))) {
                         continue;
                     }
 
@@ -2876,8 +2943,8 @@ namespace RT64 {
                     }
 
                     workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(
-                        (rect.ulx <= (scissor.ulx + 4)) ? 0.0f : voteX, (rect.uly <= (scissor.uly + 4)) ? 0.0f : voteY,
-                        (rect.lrx >= (scissor.lrx - 4)) ? 0.0f : voteX, (rect.lry >= (scissor.lry - 4)) ? 0.0f : voteY);
+                        (rect.ulx <= (scissor.ulx + 4)) ? 0.0f : vote[0], (rect.uly <= (scissor.uly + 4)) ? 0.0f : vote[1],
+                        (rect.lrx >= (scissor.lrx - 4)) ? 0.0f : vote[2], (rect.lry >= (scissor.lry - 4)) ? 0.0f : vote[3]);
                     curFollows[r] = true;
                     followed = true;
                 }
