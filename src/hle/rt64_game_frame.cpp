@@ -1148,7 +1148,8 @@ namespace RT64 {
         // wall zooms out in Bobbing Bow-loons' intro, missed a strip it had paired by a few hundredths of a texel (16.03
         // against 15.00, the frame before's top a quarter pixel above the screen: 16.00 with the row added), and the
         // frames between drew that strip where the game put it while the strips beside it slid, a tear across the wall.
-        auto cornerTexcoords = [](const DrawCall &call, const float *tc, float tcMin[2], float tcMax[2]) {
+        // Without topRow, the row a top inside a pixel adds is left out (sameCorners, atScale).
+        auto cornerTexcoords = [](const DrawCall &call, const float *tc, float tcMin[2], float tcMax[2], bool topRow = true) {
             for (uint32_t axis = 0; axis < 2; axis++) {
                 tcMin[axis] = tcMax[axis] = tc[axis];
                 for (uint32_t v = 1; v < 6; v++) {
@@ -1172,7 +1173,7 @@ namespace RT64 {
             const int32_t rectHeight = call.rect.height(true, true);
             const int32_t uvWidth = (flip ? rectHeight : rectWidth) << 2;
             const int32_t uvHeight = (flip ? rectWidth : rectHeight) << 2;
-            const float vFractionOffset = (call.rect.uly & 0x3) ? (call.rectDtdy >> 5) / 32.0f : 0.0f;
+            const float vFractionOffset = (topRow && (call.rect.uly & 0x3)) ? (call.rectDtdy >> 5) / 32.0f : 0.0f;
             const float u1 = uls / 32.0f;
             const float v1 = ult / 32.0f + vFractionOffset;
             const float u2 = (((uls << 7) + call.rectDsdx * uvWidth) >> 7) / 32.0f;
@@ -1191,11 +1192,19 @@ namespace RT64 {
         // span at their scales, if more: a rect drawn from the start of its texture at a scale that fits the texture to
         // it is narrower or wider than that fit by less than a pixel, as the game rounds both of its edges to whole
         // pixels, so its far corner is less than a pixel's texels off the texture's end, either way, in each frame. A
-        // rect drawn smaller than its texture spans more than a texel in a pixel.
+        // rect drawn smaller than its texture spans more than a texel in a pixel. That pixel is the rounding of its edges,
+        // so at another scale its corners are compared without the row a top inside a pixel adds (cornerTexcoords): that
+        // row is itself a pixel's texels, there in one frame and not the next as a zooming rect's top moves between a
+        // quarter pixel and a whole one, and with it a strip's corners were off by up to a pixel's texels of each scale
+        // and one more. Mario Party 2 draws its result banners (GOAL, MISS!) as strips of a picture that grows and
+        // shrinks every game frame, and a strip whose top had just come onto a quarter pixel (from 1268 to 1383 in
+        // 1024ths of a texel a pixel) ended 2.94 texels from its end the frame before, beyond the 2.59 its pixels span:
+        // those strips went unpaired, and the frames between drew them where the game put them while the strips beside
+        // them grew, the banner torn into bands. Without the row the same strips were 1.72 texels off at most.
         auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false) {
             float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
-            cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs);
-            cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs);
+            cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs, !atScale);
+            cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs, !atScale);
             for (uint32_t axis = 0; axis < 2; axis++) {
                 const float aMin = aMins[axis], aMax = aMaxs[axis], bMin = bMins[axis], bMax = bMaxs[axis];
                 float within = 1.0f;
