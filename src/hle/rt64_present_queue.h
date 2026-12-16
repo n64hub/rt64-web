@@ -84,6 +84,17 @@ namespace RT64 {
         // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
         uint32_t originalSlotCount = 0;
         std::chrono::nanoseconds originalSlotSpare = {};
+        // newestFrameFirst's refreshes on the desktop (threadPresent()): the refresh the last game frame's first present
+        // was shown at, how many presents that frame had, and the game's frame period, measured over the frames queued
+        // since frameAnchor (frameAnchorCount of them) a period apart. presentLog: RT64_FRAME_LOG prints a line per present.
+        bool presentLog = false;
+        Timestamp frameRefresh;
+        uint32_t frameRefreshCount = 0;
+        Timestamp presentRefresh;
+        Timestamp frameAnchor;
+        Timestamp frameLastQueued;
+        uint32_t frameAnchorCount = 0;
+        std::array<Timestamp, PRESENT_QUEUE_SIZE> queuedAt;
 
         // present-stats (?present-stats): when each present was queued, and where the present thread's time went in the
         // game frames since it last waited for one or dropped one, which it prints at each one it drops (threadLoop()).

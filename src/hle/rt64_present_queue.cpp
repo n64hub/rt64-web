@@ -55,6 +55,8 @@ namespace RT64 {
             presentQueued[writeCursor] = Timer::current();
         }
 
+        queuedAt[writeCursor] = Timer::current();
+
         int nextWriteCursor = (writeCursor + 1) % presents.size();
 
         // Stall the thread until the barrier is lifted if we're trying to write on a present being used by the GPU.
@@ -114,11 +116,17 @@ namespace RT64 {
         // game's framebuffer at the output's scale (WorkloadQueue's InterpolatedTargetSlots), 0.25-0.55 GB at 3840x2000.
         uncapped = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('uncapped') ? 1 : 0; }) != 0;
         presentStats = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('present-stats') ? 1 : 0; }) != 0;
+#   else
+        presentLog = (getenv("RT64_FRAME_LOG") != nullptr);
 #   endif
 
         presentThreadRunning = true;
         presentThread = new std::thread(&PresentQueue::threadLoop, this);
     }
+
+#if !defined(__EMSCRIPTEN__)
+    static bool compositorRefresh(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period);
+#endif
 
     void PresentQueue::threadPresent(const Present &present, bool &swapChainValid) {
         FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
@@ -354,6 +362,89 @@ namespace RT64 {
                 presentTimestamp = refreshWaited;
             }
         };
+
+        // Counted that way alone, each game frame's presents kept in step with when it was drawn, which on the desktop is
+        // when the game swapped it in (Mario Party's Input Lag Reduced: set_present_at_swap), a few ms earlier or later
+        // each frame as its work differs. Its presents went out 6-12 ms apart at 120 Hz where each shows a quarter of a
+        // frame's motion, and on a display at that rate two came for one refresh and none for the next: the boards'
+        // panning jittered. So with newestFrameFirst a game frame's presents are planned on refreshes a steady period
+        // apart, at the game's own frame rate measured from when its frames were queued: its first at the refresh after
+        // the last frame's last one, or when it is drawn if that is later, which starts the refreshes again from there.
+        // Each frame's first is planned a tenth of a millisecond earlier than that, so the refreshes come ahead of the
+        // game's swaps and wait for them, rather than drifting behind and adding lag; one drawn after its refresh moves
+        // them on to itself. A frame's presents give way to a newer frame only once it is due.
+        const bool planned = newestFrameFirst && (framesToPresent > 1) && (targetRate > 0) &&
+            (viOriginalRate > 0) && (targetRate > viOriginalRate);
+        const int32_t plannedCount = framesToPresent;
+        std::chrono::nanoseconds plannedPeriod{};
+        bool plannedOnRefreshes = false;
+        if (planned) {
+            const std::chrono::nanoseconds nominal(1'000'000'000 / viOriginalRate);
+            const Timestamp queued = queuedAt[size_t(&present - presents.data()) % presents.size()];
+            const auto measured = [&]() {
+                return (frameAnchorCount >= 8) ?
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(frameLastQueued - frameAnchor) / frameAnchorCount : nominal;
+            };
+
+            // A frame queued other than about a frame after the last (after a pause, a load, or a frame of more VIs)
+            // starts the measure again.
+            const std::chrono::nanoseconds expected = measured();
+            const auto gap = std::chrono::duration_cast<std::chrono::nanoseconds>(queued - frameLastQueued);
+            if ((frameLastQueued != Timestamp()) && (gap > expected * 3 / 4) && (gap < expected * 5 / 4)) {
+                frameAnchorCount++;
+            }
+            else {
+                frameAnchor = queued;
+                frameAnchorCount = 0;
+            }
+
+            frameLastQueued = queued;
+            const std::chrono::nanoseconds framePeriod = std::min(std::max(measured(), nominal * 49 / 50), nominal * 51 / 50);
+            plannedPeriod = std::chrono::nanoseconds(1'000'000'000 / targetRate) * framePeriod.count() / nominal.count();
+
+            const Timestamp now = Timer::current();
+            Timestamp slot = now;
+            if (frameRefresh != Timestamp()) {
+                const Timestamp due = frameRefresh + plannedPeriod * frameRefreshCount - std::chrono::microseconds(100);
+                if ((due > now) && ((due - now) < plannedPeriod * frameRefreshCount)) {
+                    slot = due;
+                }
+            }
+
+            if ((presentRefresh != Timestamp()) && (slot < (presentRefresh + plannedPeriod)) &&
+                ((presentRefresh + plannedPeriod) - slot) < plannedPeriod) {
+                slot = presentRefresh + plannedPeriod;
+            }
+
+            // Where the compositor says when the display refreshes and its rate is the one presented at, the refreshes
+            // are its own: each present planned in the middle of one, so that the 1-2 ms its wake and its draw take
+            // after the plan (as measured at 120 Hz) still make that refresh and not the next, and a period apart.
+            // Off them, a steady plan still went out 7-9 ms apart and a refresh now and then got two or none.
+            Timestamp vblank;
+            std::chrono::nanoseconds refresh(0);
+            const std::chrono::nanoseconds targetPeriod(1'000'000'000 / targetRate);
+            if (compositorRefresh(swapChainRate, vblank, refresh) && (refresh > (targetPeriod * 49 / 50)) &&
+                (refresh < (targetPeriod * 51 / 50))) {
+                const int64_t r = refresh.count();
+                const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(slot - vblank).count() % r) + r) % r;
+                const int64_t shift = (r / 2) - phase;
+                slot += std::chrono::duration_cast<Timestamp::duration>(std::chrono::nanoseconds(shift));
+                while ((slot < now) || ((presentRefresh != Timestamp()) && (slot < (presentRefresh + refresh / 2)))) {
+                    slot += std::chrono::duration_cast<Timestamp::duration>(refresh);
+                }
+
+                plannedPeriod = refresh;
+                plannedOnRefreshes = true;
+            }
+
+            frameRefresh = slot;
+            frameRefreshCount = uint32_t(plannedCount);
+        }
+        else {
+            frameRefresh = Timestamp();
+            frameAnchorCount = 0;
+            frameLastQueued = Timestamp();
+        }
 #   endif
 
         // Create the framebuffers if necessary.
@@ -368,6 +459,16 @@ namespace RT64 {
         
         for (int32_t i = 0; i < framesToPresent; i++) {
             uint32_t frameCountersNextPresented = 0;
+#       if !defined(__EMSCRIPTEN__)
+            // A planned frame's first present waits for its refresh before it is drawn, as the rest of its presents do.
+            Timestamp plannedRefresh;
+            if (planned && (i == 0)) {
+                PhaseTimer sleepTimer(this, PhaseSleep);
+                plannedRefresh = frameRefresh;
+                Timer::preciseSleepUntil(plannedRefresh);
+            }
+#       endif
+
             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
                 // Stall until the interpolated color target is available.
                 const uint32_t targetIndex = usingMSAA ? i : (i - 1);
@@ -406,14 +507,33 @@ namespace RT64 {
                         };
 
                         interpolatedLock.unlock();
-                        if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
+                        bool newerDue = true;
+                        if (planned) {
+                            // Its refresh, unless the frame's presents have fallen a whole period behind (a stall): then
+                            // they go on from now, and so does the next frame's due refresh.
+                            PhaseTimer sleepTimer(this, PhaseSleep);
+                            plannedRefresh = frameRefresh + plannedPeriod * i;
+                            const Timestamp now = Timer::current();
+                            if ((now > plannedRefresh) && ((now - plannedRefresh) >= plannedPeriod)) {
+                                // On the display's refreshes, by whole ones, to the next refresh's middle.
+                                const auto behind = std::chrono::duration_cast<std::chrono::nanoseconds>(now - plannedRefresh);
+                                const auto moved = plannedOnRefreshes ? (plannedPeriod * (behind / plannedPeriod + 1)) : behind;
+                                frameRefresh += std::chrono::duration_cast<Timestamp::duration>(moved);
+                                plannedRefresh += std::chrono::duration_cast<Timestamp::duration>(moved);
+                            }
+
+                            Timer::preciseSleepUntil(plannedRefresh);
+                            const Timestamp nextDue = frameRefresh + plannedPeriod * plannedCount - std::chrono::microseconds(100);
+                            newerDue = (Timer::current() + plannedPeriod / 2) >= nextDue;
+                        }
+                        else if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
                             PhaseTimer sleepTimer(this, PhaseSleep);
                             countFromRefresh();
                             refreshWaited = presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate);
                             Timer::preciseSleepUntil(refreshWaited);
                         }
 
-                        NewerFrame newer = newerFrame();
+                        NewerFrame newer = newerDue ? newerFrame() : NoNewer;
                         if (newer == NewerQueued) {
                             PhaseTimer workloadTimer(this, PhaseWorkload);
                             const Timestamp drawnBy = Timer::current() + std::chrono::microseconds(4000);
@@ -588,7 +708,10 @@ namespace RT64 {
                         busyLateMicro += std::max(Timer::deltaMicroseconds(presentSlot, Timer::current()), int64_t(0));
                     }
 #               else
-                    Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+                    // A planned present waited for its refresh before it was drawn.
+                    if (plannedRefresh == Timestamp()) {
+                        Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+                    }
 #               endif
                 }
 #           if defined(__EMSCRIPTEN__)
@@ -616,6 +739,17 @@ namespace RT64 {
                 pacingShown++;
 #           endif
                 presentTimestamp = Timer::current();
+#           if !defined(__EMSCRIPTEN__)
+                presentRefresh = plannedRefresh;
+                if (presentLog) {
+                    const auto sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
+                    fprintf(stderr, "PR t=%lld wl=%llu i=%d n=%d late=%lld vb=%d\n",
+                        (long long)(std::chrono::duration_cast<std::chrono::microseconds>(sinceEpoch).count()),
+                        (unsigned long long)(present.drawnWorkloadId), int(i), int(framesToPresent),
+                        (long long)((plannedRefresh == Timestamp()) ? -1 : Timer::deltaMicroseconds(plannedRefresh, presentTimestamp)),
+                        int(plannedOnRefreshes));
+                }
+#           endif
                 PhaseTimer phaseTimer(this, PhasePresent);
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
                 presentProfiler.logAndRestart();
