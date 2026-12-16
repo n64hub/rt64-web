@@ -2261,6 +2261,10 @@ namespace RT64 {
 
         thread_local std::vector<bool> curScaled;
         curScaled.assign(curRects.size(), false);
+        thread_local std::vector<bool> curJoined;
+        thread_local std::vector<FixedRect> curPrevRect;
+        curJoined.assign(curRects.size(), false);
+        curPrevRect.resize(curRects.size());
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
@@ -2291,6 +2295,47 @@ namespace RT64 {
             }
         }
 
+        // Two rects paired at another scale that meet here (an edge of one on an edge of the other, overlapping along
+        // it) and did not meet in the frame before are drawn meeting in the frames between too, that edge of each
+        // between there and the middle of where the two were: drawn each between its own, they would open a gap where
+        // they meet, or lay one over the other. Mario Party 2 shrinks a speech box as it closes, its picture drawn as
+        // strips of rows, and re-cuts the strips as it does: the frame before drew a 2-pixel strip between each two
+        // that it no longer draws, the strips left moved apart at their meeting edges (a pixel up above, a pixel down
+        // below), and the frame between showed a row of what is behind across the text at each.
+        if (!untextured) {
+            auto overlaps = [](int32_t aUl, int32_t aLr, int32_t bUl, int32_t bLr) {
+                return (aUl < bLr) && (bUl < aLr);
+            };
+
+            for (size_t a = 0; a < curRects.size(); a++) {
+                if (curScaled[a] && !curJoined[a]) {
+                    curPrevRect[a] = prevRects[curFound[a]].call->rect;
+                }
+            }
+
+            for (size_t a = 0; a < curRects.size(); a++) {
+                for (size_t b = 0; (b < curRects.size()) && curScaled[a]; b++) {
+                    if ((a == b) || !curScaled[b]) {
+                        continue;
+                    }
+
+                    const FixedRect &ca = curRects[a].call->rect;
+                    const FixedRect &cb = curRects[b].call->rect;
+                    const FixedRect &pa = prevRects[curFound[a]].call->rect;
+                    const FixedRect &pb = prevRects[curFound[b]].call->rect;
+                    if (overlaps(ca.ulx, ca.lrx, cb.ulx, cb.lrx) && (ca.lry == cb.uly) && (pa.lry != pb.uly)) {
+                        curPrevRect[a].lry = curPrevRect[b].uly = (pa.lry + pb.uly) / 2;
+                        curJoined[a] = curJoined[b] = true;
+                    }
+
+                    if (overlaps(ca.uly, ca.lry, cb.uly, cb.lry) && (ca.lrx == cb.ulx) && (pa.lrx != pb.ulx)) {
+                        curPrevRect[a].lrx = curPrevRect[b].ulx = (pa.lrx + pb.ulx) / 2;
+                        curJoined[a] = curJoined[b] = true;
+                    }
+                }
+            }
+        }
+
         // A rect of colour of another size than its look-alike before it, each edge where that one's was or where an
         // edge of a textured rect given a move (in the pass before this one) is and was: a frame around a picture that
         // zooms, drawn as rects of colour that meet it, grows and shrinks with it. Mario Party 2 opens a board with a
@@ -2300,11 +2345,13 @@ namespace RT64 {
         // its sizes and the white at the game's new size, a square ring of the board showing between them.
         if (untextured) {
             thread_local std::vector<RectCall> movers;
+            thread_local std::vector<bool> moverDropped;
             collect(curWorkload, movers, false);
+            moverDropped.assign(movers.size(), false);
             auto edgeFollows = [&](int32_t curEdge, int32_t prevEdge, bool vertical) {
-                for (const RectCall &m : movers) {
-                    const DrawCall &mc = *m.call;
-                    if (mc.callIndex >= workloadMap.rectMoves.size()) {
+                for (size_t k = 0; k < movers.size(); k++) {
+                    const DrawCall &mc = *movers[k].call;
+                    if (moverDropped[k] || (mc.callIndex >= workloadMap.rectMoves.size())) {
                         continue;
                     }
 
@@ -2340,23 +2387,81 @@ namespace RT64 {
                 return moved;
             };
 
-            for (size_t r = 0; (r < curRects.size()) && !movers.empty(); r++) {
-                if (curFound[r] < prevRects.size()) {
-                    continue;
+            // A picture that changed size whose frame before had a rect of colour on an edge that moved, one that no
+            // rect of this frame follows (above), lost its frame: it is drawn where the game put it, with its frame.
+            // The star of Mario Party 2's wipe reaches the screen's top and bottom in its last game frame, where the
+            // white above and below it is gone, and drawn between its sizes there it showed the board above and below
+            // it, where the frame before was white.
+            auto lostFrame = [&](size_t k) {
+                const DrawCall &mc = *movers[k].call;
+                if (moverDropped[k] || (mc.callIndex >= workloadMap.rectMoves.size())) {
+                    return false;
                 }
 
-                const DrawCall &curCall = *curRects[r].call;
+                const hlslpp::float4 mv = workloadMap.rectMoves[mc.callIndex];
+                const int32_t moves[4] = { int32_t(lroundf(float(mv.x) * 4.0f)), int32_t(lroundf(float(mv.y) * 4.0f)),
+                    int32_t(lroundf(float(mv.z) * 4.0f)), int32_t(lroundf(float(mv.w) * 4.0f)) };
+                if ((moves[0] == moves[2]) && (moves[1] == moves[3])) {
+                    return false;
+                }
+
+                const int32_t pm[4] = { mc.rect.ulx + moves[0], mc.rect.uly + moves[1], mc.rect.lrx + moves[2], mc.rect.lry + moves[3] };
                 for (size_t j = 0; j < prevRects.size(); j++) {
-                    const DrawCall &prevCall = *prevRects[j].call;
-                    if (prevUsed[j] || sameSize(curCall, prevCall) || !sameTiles(curCall, prevCall) || !edgesFrame(curCall, prevCall)) {
+                    if (prevUsed[j]) {
                         continue;
                     }
 
-                    // Drawn between there and here, as one at another scale is.
-                    curFound[r] = j;
-                    prevUsed[j] = true;
-                    curScaled[r] = true;
-                    break;
+                    const FixedRect &pj = prevRects[j].call->rect;
+                    const bool alongX = (pj.ulx < pm[2]) && (pm[0] < pj.lrx);
+                    const bool alongY = (pj.uly < pm[3]) && (pm[1] < pj.lry);
+                    if ((alongX && (((moves[1] != 0) && (pj.lry == pm[1])) || ((moves[3] != 0) && (pj.uly == pm[3])))) ||
+                        (alongY && (((moves[0] != 0) && (pj.lrx == pm[0])) || ((moves[2] != 0) && (pj.ulx == pm[2])))))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+            thread_local std::vector<size_t> followers;
+            for (bool again = !movers.empty(); again; ) {
+                followers.clear();
+                for (size_t r = 0; r < curRects.size(); r++) {
+                    if (curFound[r] < prevRects.size()) {
+                        continue;
+                    }
+
+                    const DrawCall &curCall = *curRects[r].call;
+                    for (size_t j = 0; j < prevRects.size(); j++) {
+                        const DrawCall &prevCall = *prevRects[j].call;
+                        if (prevUsed[j] || sameSize(curCall, prevCall) || !sameTiles(curCall, prevCall) || !edgesFrame(curCall, prevCall)) {
+                            continue;
+                        }
+
+                        // Drawn between there and here, as one at another scale is.
+                        curFound[r] = j;
+                        prevUsed[j] = true;
+                        curScaled[r] = true;
+                        followers.push_back(r);
+                        break;
+                    }
+                }
+
+                again = false;
+                for (size_t k = 0; k < movers.size(); k++) {
+                    if (lostFrame(k)) {
+                        moverDropped[k] = true;
+                        workloadMap.rectMoves[movers[k].call->callIndex] = hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        again = true;
+                    }
+                }
+
+                for (size_t f = 0; (f < followers.size()) && again; f++) {
+                    const size_t r = followers[f];
+                    prevUsed[curFound[r]] = false;
+                    curFound[r] = prevRects.size();
+                    curScaled[r] = false;
                 }
             }
         }
@@ -2682,7 +2787,7 @@ namespace RT64 {
             const float *prevTc = &prevData.triTcFloats[prevRects[found].rawVertex * 2];
             const float ds = curTc[0] - prevTc[0];
             const float dt = curTc[1] - prevTc[1];
-            const hlslpp::float4 edgeMoves = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
+            hlslpp::float4 edgeMoves = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
                 float(prevCall.rect.lrx - curCall.rect.lrx), float(prevCall.rect.lry - curCall.rect.lry)) / 4.0f;
             auto setRectMoves = [&]() {
                 if (workloadMap.rectMoves.size() <= curCall.callIndex) {
@@ -2695,6 +2800,12 @@ namespace RT64 {
             // One drawn at another scale with the same texels at its corners is drawn between there and here, its
             // texture stretched across it as the game stretches it.
             if (curScaled[r]) {
+                if (curJoined[r]) {
+                    const FixedRect &joined = curPrevRect[r];
+                    edgeMoves = hlslpp::float4(float(joined.ulx - curCall.rect.ulx), float(joined.uly - curCall.rect.uly),
+                        float(joined.lrx - curCall.rect.lrx), float(joined.lry - curCall.rect.lry)) / 4.0f;
+                }
+
                 setRectMoves();
                 continue;
             }
