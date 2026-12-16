@@ -819,7 +819,7 @@ namespace RT64 {
             uint32_t rawVertex;
         };
 
-        auto collect = [untextured](const Workload &workload, std::vector<RectCall> &rects) {
+        auto collect = [](const Workload &workload, std::vector<RectCall> &rects, bool untexturedKind) {
             rects.clear();
             uint32_t rawVertex = 0;
             const size_t rawVertexCount = workload.drawData.triTcFloats.size() / 2;
@@ -834,7 +834,7 @@ namespace RT64 {
                     for (uint32_t c = 0; c < proj.gameCallCount; c++) {
                         const DrawCall &call = proj.gameCalls[c].callDesc;
                         const bool oneRect = (call.triangleCount == 2) && ((rawVertex + 6) <= rawVertexCount);
-                        const bool kind = untextured ? (call.tileCount == 0) : (call.textureOn && (call.tileCount > 0) && (call.tileCount <= 8));
+                        const bool kind = untexturedKind ? (call.tileCount == 0) : (call.textureOn && (call.tileCount > 0) && (call.tileCount <= 8));
                         if ((proj.type == Projection::Type::Rectangle) && oneRect && kind) {
                             rects.push_back({ &call, rawVertex });
                         }
@@ -848,8 +848,8 @@ namespace RT64 {
         thread_local std::vector<RectCall> curRects;
         thread_local std::vector<RectCall> prevRects;
         thread_local std::vector<bool> prevUsed;
-        collect(curWorkload, curRects);
-        collect(prevWorkload, prevRects);
+        collect(curWorkload, curRects, untextured);
+        collect(prevWorkload, prevRects, untextured);
         prevUsed.assign(prevRects.size(), false);
 
         const DrawData &curData = curWorkload.drawData;
@@ -2288,6 +2288,76 @@ namespace RT64 {
             if (curFound[r] < prevRects.size()) {
                 prevUsed[curFound[r]] = true;
                 curScaled[r] = true;
+            }
+        }
+
+        // A rect of colour of another size than its look-alike before it, each edge where that one's was or where an
+        // edge of a textured rect given a move (in the pass before this one) is and was: a frame around a picture that
+        // zooms, drawn as rects of colour that meet it, grows and shrinks with it. Mario Party 2 opens a board with a
+        // star wipe, a star picture zoomed out from the screen's middle at another scale every game frame and four
+        // white rects around it out to the screen's edges, and with the star paired at its scale (centreMovedLess) and
+        // the white rects, each of another size every game frame, unpaired, the frame between drew the star between
+        // its sizes and the white at the game's new size, a square ring of the board showing between them.
+        if (untextured) {
+            thread_local std::vector<RectCall> movers;
+            collect(curWorkload, movers, false);
+            auto edgeFollows = [&](int32_t curEdge, int32_t prevEdge, bool vertical) {
+                for (const RectCall &m : movers) {
+                    const DrawCall &mc = *m.call;
+                    if (mc.callIndex >= workloadMap.rectMoves.size()) {
+                        continue;
+                    }
+
+                    const hlslpp::float4 mv = workloadMap.rectMoves[mc.callIndex];
+                    const int32_t ul = vertical ? mc.rect.uly : mc.rect.ulx;
+                    const int32_t lr = vertical ? mc.rect.lry : mc.rect.lrx;
+                    const int32_t ulMove = int32_t(lroundf((vertical ? float(mv.y) : float(mv.x)) * 4.0f));
+                    const int32_t lrMove = int32_t(lroundf((vertical ? float(mv.w) : float(mv.z)) * 4.0f));
+                    if (((ulMove != 0) && (ul == curEdge) && ((ul + ulMove) == prevEdge)) || ((lrMove != 0) && (lr == curEdge) && ((lr + lrMove) == prevEdge))) {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+            auto edgesFrame = [&](const DrawCall &a, const DrawCall &b) {
+                const int32_t aEdges[4] = { a.rect.ulx, a.rect.uly, a.rect.lrx, a.rect.lry };
+                const int32_t bEdges[4] = { b.rect.ulx, b.rect.uly, b.rect.lrx, b.rect.lry };
+                bool moved = false;
+                for (uint32_t e = 0; e < 4; e++) {
+                    if (aEdges[e] == bEdges[e]) {
+                        continue;
+                    }
+
+                    if (!edgeFollows(aEdges[e], bEdges[e], (e & 1) != 0)) {
+                        return false;
+                    }
+
+                    moved = true;
+                }
+
+                return moved;
+            };
+
+            for (size_t r = 0; (r < curRects.size()) && !movers.empty(); r++) {
+                if (curFound[r] < prevRects.size()) {
+                    continue;
+                }
+
+                const DrawCall &curCall = *curRects[r].call;
+                for (size_t j = 0; j < prevRects.size(); j++) {
+                    const DrawCall &prevCall = *prevRects[j].call;
+                    if (prevUsed[j] || sameSize(curCall, prevCall) || !sameTiles(curCall, prevCall) || !edgesFrame(curCall, prevCall)) {
+                        continue;
+                    }
+
+                    // Drawn between there and here, as one at another scale is.
+                    curFound[r] = j;
+                    prevUsed[j] = true;
+                    curScaled[r] = true;
+                    break;
+                }
             }
         }
 
