@@ -93,6 +93,10 @@ namespace RT64 {
         }
     }
 
+#if !defined(__EMSCRIPTEN__)
+    static bool compositorRefresh(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period);
+#endif
+
     void PresentQueue::waitForIdle() {
         std::unique_lock<std::mutex> threadLock(threadMutex);
     }
@@ -123,10 +127,6 @@ namespace RT64 {
         presentThreadRunning = true;
         presentThread = new std::thread(&PresentQueue::threadLoop, this);
     }
-
-#if !defined(__EMSCRIPTEN__)
-    static bool compositorRefresh(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period);
-#endif
 
     void PresentQueue::threadPresent(const Present &present, bool &swapChainValid) {
         FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
@@ -445,6 +445,9 @@ namespace RT64 {
             frameAnchorCount = 0;
             frameLastQueued = Timestamp();
         }
+
+        // The refresh this present of the game frame waited for, if it was planned.
+        Timestamp plannedRefresh;
 #   endif
 
         // Create the framebuffers if necessary.
@@ -459,16 +462,6 @@ namespace RT64 {
         
         for (int32_t i = 0; i < framesToPresent; i++) {
             uint32_t frameCountersNextPresented = 0;
-#       if !defined(__EMSCRIPTEN__)
-            // A planned frame's first present waits for its refresh before it is drawn, as the rest of its presents do.
-            Timestamp plannedRefresh;
-            if (planned && (i == 0)) {
-                PhaseTimer sleepTimer(this, PhaseSleep);
-                plannedRefresh = frameRefresh;
-                Timer::preciseSleepUntil(plannedRefresh);
-            }
-#       endif
-
             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
                 // Stall until the interpolated color target is available.
                 const uint32_t targetIndex = usingMSAA ? i : (i - 1);
@@ -482,6 +475,9 @@ namespace RT64 {
                 if ((frameCounters.available == targetIndex) && frameCounters.skipped) {
                     framesToPresent = std::min(int(frameCounters.available), i + 1);
                     frameCountersNextPresented = frameCounters.count;
+#               if !defined(__EMSCRIPTEN__)
+                    plannedRefresh = Timestamp();
+#               endif
                 }
                 else {
 #               if !defined(__EMSCRIPTEN__)
@@ -568,6 +564,16 @@ namespace RT64 {
             else if (framesToPresent == 1) {
                 frameCountersNextPresented = frameCounters.count;
             }
+#       if !defined(__EMSCRIPTEN__)
+            // A planned frame's first present waits for its refresh before it is drawn, as the rest of its presents do.
+            if (i == 0) {
+                plannedRefresh = planned ? frameRefresh : Timestamp();
+                if (planned) {
+                    PhaseTimer sleepTimer(this, PhaseSleep);
+                    Timer::preciseSleepUntil(plannedRefresh);
+                }
+            }
+#       endif
 
             uint32_t swapChainIndex = 0;
             const bool presentFrame = (i < framesToPresent) && swapChainValid;
@@ -737,19 +743,18 @@ namespace RT64 {
                 RenderCommandSemaphore *waitSemaphore = drawSemaphores[swapChainIndex].get();
 #           if defined(__EMSCRIPTEN__)
                 pacingShown++;
-#           endif
-                presentTimestamp = Timer::current();
-#           if !defined(__EMSCRIPTEN__)
+#           else
                 presentRefresh = plannedRefresh;
                 if (presentLog) {
                     const auto sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
                     fprintf(stderr, "PR t=%lld wl=%llu i=%d n=%d late=%lld vb=%d\n",
                         (long long)(std::chrono::duration_cast<std::chrono::microseconds>(sinceEpoch).count()),
                         (unsigned long long)(present.drawnWorkloadId), int(i), int(framesToPresent),
-                        (long long)((plannedRefresh == Timestamp()) ? -1 : Timer::deltaMicroseconds(plannedRefresh, presentTimestamp)),
+                        (long long)((plannedRefresh == Timestamp()) ? -1 : Timer::deltaMicroseconds(plannedRefresh, Timer::current())),
                         int(plannedOnRefreshes));
                 }
 #           endif
+                presentTimestamp = Timer::current();
                 PhaseTimer phaseTimer(this, PhasePresent);
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
                 presentProfiler.logAndRestart();
