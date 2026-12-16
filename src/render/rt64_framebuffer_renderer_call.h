@@ -52,6 +52,12 @@ namespace RT64 {
                 interop::float2 screenScale;
                 interop::float2 screenOffset;
                 RenderRect scissor;
+
+                // A call in a depth group that compares depth and writes none draws a hair nearer (GroupNearerScale in
+                // FramebufferRenderer::submitRasterScene()), so that it passes where its group wrote the same surface's
+                // depth before it.
+                bool groupNearer;
+
 #           if RT64_EXACT_PRIM_DEPTH
                 // The depth a G_ZS_PRIM draw's viewport range is narrowed to (RT64_EXACT_PRIM_DEPTH), or -1.
                 float primDepth;
@@ -69,11 +75,6 @@ namespace RT64 {
                 uint32_t indexStart;
                 uint32_t faceCount;
                 bool vertexTestZ : 1;
-
-                // A call in a depth group that compares depth and writes none draws a hair nearer (GroupNearerScale in
-                // FramebufferRenderer::submitRasterScene()), so that it passes where its group wrote the same surface's
-                // depth before it.
-                bool groupNearer : 1;
                 bool postBlendDitherNoise : 1;
                 bool postBlendDitherNoiseNegative : 1;
             } triangles;
@@ -91,11 +92,13 @@ namespace RT64 {
 
             // A depth group's save or restore: where its calls are in the scene's instance indices, count of them from
             // first, and which copy it makes (FramebufferRenderer::submitRasterScene()). A save that begins a run of
-            // groups covers every group in the run, and the run's other saves copy nothing.
+            // groups covers every group in the run, and the run's other saves copy nothing. And FbParams.resolution, which
+            // the copy (DepthGroupCopyVS.hlsl) places the group's triangles with as RasterVS does.
             struct {
                 uint32_t first;
                 uint32_t count;
                 DepthGroupCopy copy;
+                interop::float2 resolution;
             } depthGroup;
         };
 

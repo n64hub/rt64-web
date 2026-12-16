@@ -44,9 +44,6 @@ namespace RT64 {
         resolvedTexture.reset();
         downsampledTexture.reset();
         dummyTexture.reset();
-        savedDepthCopyDescSet.reset();
-        savedDepthFramebuffer.reset();
-        savedDepthTextureView.reset();
         savedDepthTexture.reset();
         textureFramebuffer.reset();
         resolveFramebuffer.reset();
@@ -365,6 +362,11 @@ namespace RT64 {
         assert(worker != nullptr);
 
         if (savedDepthTexture == nullptr) {
+            // What was made from a saved depth that releaseTextures() let go goes too, here rather than there, where some
+            // games' own rt64 patches change every line.
+            savedDepthCopyDescSet.reset();
+            savedDepthFramebuffer.reset();
+            savedDepthTextureView.reset();
             savedDepthTexture = worker->device->createTexture(RenderTextureDesc::DepthTarget(width, height, format, multisampling));
             savedDepthTexture->setName("Render Target Saved Depth #" + std::to_string(addressForName));
         }

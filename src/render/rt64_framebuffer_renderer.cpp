@@ -52,11 +52,6 @@ namespace interop {
 };
 
 namespace RT64 {
-    // How much nearer a depth group's call that compares depth and writes none draws (InstanceDrawCall::triangles.
-    // groupNearer): its depth times this, 2^-16 of it nearer, many times a float depth's precision (2^-24 of it) and
-    // far less than a decal's tolerance.
-    static const float GroupNearerScale = 1.0f - 1.0f / 65536.0f;
-
     // Helper functions.
     
     RenderRect convertFixedRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbWidth, float aspectRatioScale, float extOriginPercentage, int32_t horizontalMisalignment, uint16_t leftOrigin, uint16_t rightOrigin) {
@@ -734,6 +729,9 @@ namespace RT64 {
                 // scaled towards the near end, which moves a depth by the same fraction of itself wherever it is, as a
                 // float depth's precision does.
                 if (triangles.groupNearer) {
+                    // How much nearer: its depth times this, 2^-16 of it nearer, many times a float depth's precision
+                    // (2^-24 of it) and far less than a decal's tolerance.
+                    const float GroupNearerScale = 1.0f - 1.0f / 65536.0f;
                     RenderViewport nearerViewport = framebuffer.viewport;
 #               if RT64_EXACT_PRIM_DEPTH
                     if (triangles.primDepth >= 0.0f) {
@@ -835,7 +833,7 @@ namespace RT64 {
                     worker->commandList->setIndexBuffer(&indexBufferView);
 
                     interop::DepthGroupCopyCB copyCB;
-                    copyCB.resolution = framebuffer.resolution;
+                    copyCB.resolution = drawCall.depthGroup.resolution;
                     copyCB.padding = { 0.0f, 0.0f };
                     for (uint32_t c = 0; c < drawCall.depthGroup.count; c++) {
                         // A run's save also passes the ops between its groups and the calls there, which keep depth: it
@@ -1663,6 +1661,7 @@ namespace RT64 {
                     depthOp.depthGroup.first = uint32_t(depthGroupIndices.size()) + 1;
                     depthOp.depthGroup.count = 0;
                     depthOp.depthGroup.copy = InstanceDrawCall::DepthGroupCopy::Whole;
+                    depthOp.depthGroup.resolution = fbParams.resolution;
                 }
                 else {
                     InstanceDrawCall &saveOp = instanceDrawCallVector[saveOpIndex];
@@ -1832,7 +1831,6 @@ namespace RT64 {
         const float originalWidth = p.fbWidth * p.resolutionScale.y;
         const float commonHeight = float(p.targetHeight);
         framebuffer.viewport = RenderViewport(0.0f, 0.0f, wideWidth, commonHeight);
-        framebuffer.resolution = fbParams.resolution;
         
         const interop::float2 halfViewportSize = { framebuffer.viewport.width / 2.0f, framebuffer.viewport.height / 2.0f };
         const interop::float2 halfPixelOffset = { 1.0f / framebuffer.viewport.width, -1.0f / framebuffer.viewport.height };
@@ -2040,9 +2038,9 @@ namespace RT64 {
                                 (call.shaderDesc.otherMode.cvgDst() == CVG_DST_WRAP) || (call.shaderDesc.otherMode.cvgDst() == CVG_DST_SAVE));
                         }
                         
+                        triangles.groupNearer = false;
                         triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
-                        triangles.groupNearer = false;
                         triangles.postBlendDitherNoise = false;
 
                         float invRatioScale = 1.0f / aspectRatioScale;
