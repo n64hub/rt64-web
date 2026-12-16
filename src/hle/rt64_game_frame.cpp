@@ -928,9 +928,12 @@ namespace RT64 {
         // frame before, sameLookNow() two of this frame). Two of this frame looked up as one of each read b's tiles past
         // the end of the frame before's when this frame had more: Excitebike 64's Canyon Chasm at 4K and 120 Hz crashed
         // there 15 s into its race in one run in six, and the game froze behind the crash. The fields the RDP doesn't
-        // read for them are left out: the mirror bit (sampledAddressing), and the palette but for a 4-bit texture (an
-        // 8-bit one indexes the whole TLUT, a wider one none). Mario Party 3's title picture, 32-bit, sets palette 1 on
-        // the frame it starts zooming in and 0 before.
+        // read for them are left out: the mirror bit (sampledAddressing), and the palette but for a 4-bit texture drawn
+        // through the TLUT (an 8-bit one indexes the whole TLUT, a wider one none, and with the TLUT off a 4-bit one is
+        // its own colour or intensity). Mario Party 3's title picture, 32-bit, sets palette 1 on the frame it starts
+        // zooming in and 0 before, and Mario Party 2's MISS! banner draws its outline, a 4-bit intensity picture, with
+        // palette 1 in some game frames and 0 in others as it zooms: those outline strips went unpaired while the fill
+        // inside them grew, the outline a step ahead of the letters in the frame between.
         auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
             if (a.tileCount != b.tileCount) {
                 return false;
@@ -957,7 +960,8 @@ namespace RT64 {
                 const interop::RDPTile &ta = aData.rdpTiles[a.tileIndex + t];
                 const interop::RDPTile &tb = bData.rdpTiles[b.tileIndex + t];
                 if (!sameTexels ||
-                    (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || ((ta.siz == G_IM_SIZ_4b) && (ta.palette != tb.palette)) ||
+                    (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (a.otherMode.textLUT() != b.otherMode.textLUT()) ||
+                    ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
                     (ta.masks != tb.masks) || (ta.maskt != tb.maskt) ||
                     (sampledAddressing(ta.cms, ta.masks) != sampledAddressing(tb.cms, tb.masks)) ||
                     (sampledAddressing(ta.cmt, ta.maskt) != sampledAddressing(tb.cmt, tb.maskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
