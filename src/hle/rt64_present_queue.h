@@ -32,6 +32,7 @@ namespace RT64 {
             SharedQueueResources *sharedResources = nullptr;
             const ShaderLibrary *shaderLibrary = nullptr;
             UserConfiguration::GraphicsAPI createdGraphicsAPI = UserConfiguration::GraphicsAPI::OptionCount;
+            bool swapChainPresentWaitEnabled = false;
         };
 
         External ext;
@@ -61,7 +62,6 @@ namespace RT64 {
         ProfilingTimer presentProfiler = ProfilingTimer(120);
         Timestamp presentTimestamp;
         VIHistory viHistory;
-        bool presentWaitEnabled = false;
         uint32_t pacingMultiple = 0;
         // pace()'s window: when each present was taken, whether it was dropped, and pacingShown then.
         struct PacingPresent {
