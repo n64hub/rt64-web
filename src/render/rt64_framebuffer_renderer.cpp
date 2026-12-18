@@ -54,14 +54,14 @@ namespace interop {
 namespace RT64 {
     // Helper functions.
     
-    RenderRect convertFixedRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbWidth, float aspectRatioScale, float extOriginPercentage, int32_t horizontalMisalignment, uint16_t leftOrigin, uint16_t rightOrigin) {
+    RenderRect convertFixedRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbLeft, int32_t fbRight, float aspectRatioScale, float extOriginPercentage, int32_t horizontalMisalignment, int32_t leftOrigin, int32_t rightOrigin) {
         if (!rect.isNull()) {
-            auto computeOrigin = [=](uint16_t origin) {
+            auto computeOrigin = [=](int32_t origin) {
                 if (origin < G_EX_ORIGIN_NONE) {
-                    return std::lround(((fbWidth * origin) / G_EX_ORIGIN_RIGHT) * extOriginPercentage + (fbWidth / 2) * (1.0f - extOriginPercentage));
+                    return std::lround((fbLeft + (((fbRight - fbLeft) * origin) / G_EX_ORIGIN_RIGHT)) * extOriginPercentage + (float(fbLeft + fbRight) / 2.0f) * (1.0f - extOriginPercentage));
                 }
                 else {
-                    return fbWidth / 2L;
+                    return (fbLeft + fbRight) / 2L;
                 }
             };
 
@@ -111,18 +111,18 @@ namespace RT64 {
         }
     }
     
-    RenderViewport convertViewportRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbWidth, float aspectRatioScale, float extOriginPercentage, float horizontalMisalignment, uint16_t leftOrigin, uint16_t rightOrigin) {
-        auto computeOrigin = [=](uint16_t origin) {
+    RenderViewport convertViewportRect(FixedRect rect, hlslpp::float2 resScale, int32_t fbLeft, int32_t fbRight, float aspectRatioScale, float extOriginPercentage, float horizontalMisalignment, int32_t leftOrigin, int32_t rightOrigin) {
+        auto computeOrigin = [=](int32_t origin) {
             if (origin < G_EX_ORIGIN_NONE) {
-                return ((fbWidth * origin) / G_EX_ORIGIN_RIGHT) * extOriginPercentage + (fbWidth / 2) * (1.0f - extOriginPercentage);
+                return (fbLeft + (((fbRight - fbLeft) * origin) / G_EX_ORIGIN_RIGHT)) * extOriginPercentage + (float(fbLeft + fbRight) / 2.0f) * (1.0f - extOriginPercentage);
             }
             else {
-                return float(fbWidth) / 2;
+                return float(fbLeft + fbRight) / 2;
             }
         };
         
         // As convertFixedRect's: toward the origin's edge, up on the right half, one on the grid staying put.
-        auto correctMisalignment = [=](float coord, uint16_t origin) {
+        auto correctMisalignment = [=](float coord, int32_t origin) {
             if (origin < G_EX_ORIGIN_NONE) {
                 if (origin > G_EX_ORIGIN_CENTER) {
                     const float remainder = std::fmod(-(coord + horizontalMisalignment), resScale[1]);
@@ -1827,15 +1827,11 @@ namespace RT64 {
         InstanceDrawCall instanceDrawCall;
         interop::RenderIndices renderIndices;
         uint32_t globalCallIndex = 0;
-        const float wideWidth = p.fbWidth * p.resolutionScale.x;
         const float originalWidth = p.fbWidth * p.resolutionScale.y;
-        const float commonHeight = float(p.targetHeight);
-        framebuffer.viewport = RenderViewport(0.0f, 0.0f, wideWidth, commonHeight);
-        
+        framebuffer.viewport = RenderViewport(0.0f, 0.0f, p.fbWidth * p.resolutionScale.x, float(p.targetHeight));
+
         const interop::float2 halfViewportSize = { framebuffer.viewport.width / 2.0f, framebuffer.viewport.height / 2.0f };
         const interop::float2 halfPixelOffset = { 1.0f / framebuffer.viewport.width, -1.0f / framebuffer.viewport.height };
-        const float middleViewport = (wideWidth / 2.0f) - (originalWidth / 2.0f);
-        const float extOriginPercentage = p.extAspectPercentage;
 #   if RT64_COPLANAR_OVERLAYS
         // The opaque triangles this pair has drawn so far, that a later call's may lie over (rt64_coplanar_overlays.h),
         // kept with what each call got for the presents after this one that draw the same workload. The runs of the
@@ -1883,26 +1879,43 @@ namespace RT64 {
             float projInvRatioScale = 1.0f / aspectRatioScale;
             const int16_t *viewportClipRatios = &drawData.viewportClipRatios[proj.transformsIndex * 4];
             const uint16_t viewportOrigin = drawData.viewportOrigins[proj.transformsIndex];
+            const uint16_t viewportAspect = drawData.viewportAspects[proj.transformsIndex];
+            const bool projUsesScreenArea = proj.screenAreaBounds != 0;
+            const uint16_t fbLeft = projUsesScreenArea ? proj.screenAreaLeft : 0;
+            const uint16_t fbRight = projUsesScreenArea ? proj.screenAreaRight : p.fbWidth;
+            const float aspectRatioSource = projUsesScreenArea ? (float(proj.screenAreaRight - proj.screenAreaLeft) / float(proj.screenAreaBottom - proj.screenAreaTop)) : p.aspectRatioSource;
+            const float reducedExtTarget = p.extAspectRatioTarget - aspectRatioSource;
+            const float reducedDisplayTarget = p.aspectRatioTarget - aspectRatioSource;
+            const float extAspectPercentage = (reducedExtTarget > 0.0f) && (reducedDisplayTarget > 0.0f) ? std::clamp((reducedExtTarget / reducedDisplayTarget), 0.0f, 1.0f) : 0.0f;
             if (proj.usesViewport()) {
                 // The call's scissor spans the whole width of the framebuffer pair scissor. Custom origin must not be in use to be able to use the stretched viewport.
                 const auto &viewport = drawData.rspViewports[proj.transformsIndex];
-                FixedRect intersectionRect = proj.scissorRect.intersection(viewport.rect(viewportClipRatios));
-                bool coversWholeWidth = !intersectionRect.isEmpty() && (intersectionRect.ulx <= fbPair.scissorRect.ulx) && (intersectionRect.lrx >= fbPair.scissorRect.lrx);
-                bool horizontalRatio = !intersectionRect.isEmpty() && (intersectionRect.width(true, true) > intersectionRect.height(true, true));
-                bool useWideViewport = (viewportOrigin == G_EX_ORIGIN_NONE) && coversWholeWidth && horizontalRatio;
+                bool useWideViewport = false;
+                if (viewportAspect == G_EX_ASPECT_AUTO) {
+                    const FixedRect intersectionRect = proj.scissorRect.intersection(viewport.rect(viewportClipRatios));
+                    const int32_t fbLeft = projUsesScreenArea ? int32_t(proj.screenAreaLeft) * 4 : fbPair.scissorRect.ulx;
+                    const int32_t fbRight = projUsesScreenArea ? int32_t(proj.screenAreaRight) * 4 : fbPair.scissorRect.lrx;
+                    const bool coversWholeWidth = !intersectionRect.isEmpty() && (intersectionRect.ulx <= fbLeft) && (intersectionRect.lrx >= fbRight);
+                    const bool horizontalRatio = !intersectionRect.isEmpty() && (intersectionRect.width(true, true) > intersectionRect.height(true, true));
+                    useWideViewport = (viewportOrigin == G_EX_ORIGIN_NONE) && coversWholeWidth && horizontalRatio;
+                } else {
+                    useWideViewport = (viewportAspect == G_EX_ASPECT_STRETCH);
+                }
+
                 if (useWideViewport) {
                     projInvRatioScale = 1.0f;
                 }
                 else {
-                    triangles.screenScale.x = originalWidth / wideWidth;
+                    triangles.screenScale.x = p.resolutionScale.y / p.resolutionScale.x;
 
                     if (viewportOrigin < G_EX_ORIGIN_NONE) {
-                        const float centerOffset = ((middleViewport * viewportOrigin) / G_EX_ORIGIN_CENTER) * extOriginPercentage + middleViewport * (1.0f - extOriginPercentage);
-                        triangles.screenOffset.x = halfPixelOffset.x + ((centerOffset - middleViewport) / halfViewportSize.x);
+                        const float middleOrigin = (fbLeft + (((fbRight - fbLeft) * viewportOrigin) / G_EX_ORIGIN_RIGHT)) * extAspectPercentage + ((fbLeft + fbRight) / 2.0f) * (1.0f - extAspectPercentage);
+                        const float middleViewport = (middleOrigin + ((p.fbWidth / 2.0f) - middleOrigin) * projInvRatioScale) * p.resolutionScale.x;
+                        triangles.screenOffset.x = halfPixelOffset.x + (middleViewport - halfViewportSize.x) / halfViewportSize.x;
                     }
                 }
 
-                viewportClip = convertViewportRect(viewport.rect(viewportClipRatios), p.resolutionScale, p.fbWidth, projInvRatioScale, extOriginPercentage, 0.0f, viewportOrigin, viewportOrigin);
+                viewportClip = convertViewportRect(viewport.rect(viewportClipRatios), p.resolutionScale, fbLeft, fbRight, projInvRatioScale, extAspectPercentage, 0.0f, viewportOrigin, viewportOrigin);
             }
 
             for (uint32_t d = 0; (d < proj.gameCallCount) && (globalCallIndex < p.maxGameCall); d++) {
@@ -1946,7 +1959,7 @@ namespace RT64 {
                         horizontalMisalignment = int32_t(p.horizontalMisalignment);
                     }
 
-                    clearRect.rect = convertFixedRect(call.callDesc.rect, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, horizontalMisalignment, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin);
+                    clearRect.rect = convertFixedRect(call.callDesc.rect, p.resolutionScale, fbLeft, fbRight, invRatioScale, extAspectPercentage, horizontalMisalignment, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin);
                 }
                 else if (call.callDesc.extendedType != DrawExtendedType::None) {
                     switch (call.callDesc.extendedType) {
@@ -2090,7 +2103,7 @@ namespace RT64 {
                                 horizontalMisalignment = p.horizontalMisalignment;
                             }
 
-                            RenderViewport viewportRect = convertViewportRect(call.callDesc.rect, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, horizontalMisalignment, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin);
+                            RenderViewport viewportRect = convertViewportRect(call.callDesc.rect, p.resolutionScale, fbLeft, fbRight, invRatioScale, extAspectPercentage, horizontalMisalignment, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin);
                             triangles.screenScale = { viewportRect.width / framebuffer.viewport.width, viewportRect.height / framebuffer.viewport.height };
                             triangles.screenOffset.x = halfPixelOffset.x + ((viewportRect.x + viewportRect.width / 2.0f) - halfViewportSize.x) / halfViewportSize.x;
                             triangles.screenOffset.y = halfPixelOffset.y + (halfViewportSize.y - (viewportRect.y + viewportRect.height / 2.0f)) / halfViewportSize.y;
@@ -2230,7 +2243,7 @@ namespace RT64 {
                             scissorHorizontalMisalignment = p.horizontalMisalignment;
                         }
 
-                        triangles.scissor = convertFixedRect(call.callDesc.scissorRect, p.resolutionScale, p.fbWidth, scissorInvRatioScale, extOriginPercentage, int32_t(scissorHorizontalMisalignment), call.callDesc.scissorLeftOrigin, call.callDesc.scissorRightOrigin);
+                        triangles.scissor = convertFixedRect(call.callDesc.scissorRect, p.resolutionScale, fbLeft, fbRight, scissorInvRatioScale, extAspectPercentage, int32_t(scissorHorizontalMisalignment), call.callDesc.scissorLeftOrigin, call.callDesc.scissorRightOrigin);
 
                         bool usesViewport = (proj.type == Projection::Type::Perspective) || (proj.type == Projection::Type::Orthographic);
                         if (usesViewport) {
