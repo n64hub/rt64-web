@@ -951,8 +951,10 @@ namespace RT64 {
                 RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32B32A32_FLOAT, 0, 0)
             };
 
+            // Its pipeline reads vertices, which D3D12 only allows with a layout that says so: without it the pipeline
+            // fails to create and every copy draws nothing, so a group's depth is never restored.
             RenderTargetCopyDescriptorSet descriptorSet;
-            layoutBuilder.begin();
+            layoutBuilder.begin(false, true);
             layoutBuilder.addDescriptorSet(descriptorSet);
             layoutBuilder.addPushConstant(0, 0, sizeof(interop::DepthGroupCopyCB), RenderShaderStageFlag::VERTEX);
             layoutBuilder.end();
