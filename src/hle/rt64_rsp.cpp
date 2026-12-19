@@ -1189,7 +1189,7 @@ namespace RT64 {
 
         if (drawCall.coverPossible) {
             auto magnitude = [](float v) { return (v < 0.0f) ? -v : v; };
-            const interop::RSPViewport &coverViewport = viewportStack[viewportStackSize - 1];
+            const interop::RSPViewport &coverViewport = curViewport;
             const float halfWidth = magnitude(float(coverViewport.scale.x));
             const float halfHeight = magnitude(float(coverViewport.scale.y));
             const float centerX = float(coverViewport.translate.x);
@@ -1238,7 +1238,7 @@ namespace RT64 {
         const FixedRect &scissorRect = state->rdp->scissorRectStack[state->rdp->scissorStackSize - 1];
         if (!scissorRect.isNull()) {
             const int16_t viewportRatios[4] = { 1, 1, -1, -1 };
-            const FixedRect viewportRect = viewportStack[viewportStackSize - 1].rect(viewportRatios).intersection(scissorRect);
+            const FixedRect viewportRect = curViewport.rect(viewportRatios).intersection(scissorRect);
             if (!viewportRect.isNull()) {
                 fbPair.viewportRect.merge(viewportRect);
             }
@@ -1247,7 +1247,7 @@ namespace RT64 {
         // RT64_FRAME_DUMP's sides.tsv: where across its view each triangle of the 3D world lies (rt64_frame_dump.h).
         FrameDump *frameDump = FrameDump::get();
         if ((frameDump != nullptr) && visibleTri && !unprojectable && (getCurrentProjectionType() == Projection::Type::Perspective)) {
-            const interop::RSPViewport &viewport = viewportStack[viewportStackSize - 1];
+            const interop::RSPViewport &viewport = curViewport;
             const float halfWidth = std::abs(float(viewport.scale.x));
             float x0 = float(posScreen[globalIndices[0]][0]);
             float x1 = x0;
@@ -1280,7 +1280,7 @@ namespace RT64 {
             // opening parade, drawn in an RSP task of their own with their shadows in another, vanished one by one
             // as each passed wholly out of 4:3, short of the window's edge, and left their shadows running on.
             if (!unprojectable) {
-                const FixedRect inside = viewportStack[viewportStackSize - 1].rect(clipRatios.data()).intersection(scissorRect);
+                const FixedRect inside = curViewport.rect(clipRatios.data()).intersection(scissorRect);
                 const int32_t insideWidth = inside.lrx - inside.ulx;
                 if (!inside.isNull() && (insideWidth > 0) && (drawRect.uly < inside.lry) && (drawRect.lry > inside.uly)) {
                     if ((drawRect.lrx <= inside.ulx) && (drawRect.lrx > (inside.ulx - insideWidth))) {
