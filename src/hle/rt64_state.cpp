@@ -1152,6 +1152,7 @@ namespace RT64 {
         
         // Copy the current state's extended parameters into the workload.
         workload.extended.ditherNoiseStrength = extended.ditherNoiseStrength;
+        workload.extended.consoleGrain = ext.enhancementConfig->ditherNoise.consoleStrength;
         workload.extended.texcoordWrapPoint = extended.texcoordWrapPoint;
         workload.extended.pipelineWarmUp = extended.pipelineWarmUp;
 
@@ -1647,7 +1648,7 @@ namespace RT64 {
                 scratchFbChangePool.reset();
                 ext.framebufferGraphicsWorker->commandList->begin();
                 framebufferManager.resetOperations();
-                framebufferRenderer->resetFramebuffers(ext.framebufferGraphicsWorker, false, workload.extended.ditherNoiseStrength, renderTargetManager.multisampling);
+                framebufferRenderer->resetFramebuffers(ext.framebufferGraphicsWorker, false, workload.extended.ditherNoiseStrength, workload.extended.consoleGrain, uint32_t(workload.workloadId), renderTargetManager.multisampling);
                 framebufferIndex = 0;
             };
 
@@ -2845,6 +2846,10 @@ namespace RT64 {
                     ImGui::Indent();
                     enhanceConfigChanged = ImGui::Checkbox("Scale LOD", &enhancementConfig.textureLOD.scale) || enhanceConfigChanged;
                     enhanceConfigChanged = ImGui::Checkbox("Force Point Filtering", &enhancementConfig.textureFilter.forcePoint) || enhanceConfigChanged;
+                    ImGui::Unindent();
+                    ImGui::Text("Dither Noise");
+                    ImGui::Indent();
+                    enhanceConfigChanged = ImGui::SliderFloat("Console Grain", &enhancementConfig.ditherNoise.consoleStrength, 0.0f, 4.0f) || enhanceConfigChanged;
                     ImGui::Unindent();
 
                     ImGui::EndTabItem();

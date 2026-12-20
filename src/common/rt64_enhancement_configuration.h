@@ -53,6 +53,17 @@ namespace RT64 {
             bool forcePoint = false;
         };
 
+        // The console's grain: the RDP adds noise to every pixel a draw with G_CD_NOISE (its rgbDither) writes, before
+        // it rounds the colour to the framebuffer's 5 bits, so a draw asking for it shows grain a console pixel big.
+        // Upstream draws that noise only for rects that neither test nor write depth, a pixel of the output each. With
+        // a strength above 0, every such draw gets it, 3D and depth-tested ones too (only where the draw passed its
+        // depth test), one value per console pixel, held over the frames interpolated from one game frame, at this
+        // many times upstream's range (2 is about a console's grain at a console pixel's scale). Off unless a game sets
+        // it: the constructor sets only upstream's fields.
+        struct DitherNoise {
+            float consoleStrength = 0.0f;
+        };
+
         Framebuffer framebuffer;
         Presentation presentation;
         Rect rect;
@@ -60,6 +71,7 @@ namespace RT64 {
         S2DEX s2dex;
         TextureLOD textureLOD;
         TextureFilter textureFilter;
+        DitherNoise ditherNoise;
 
         EnhancementConfiguration();
     };

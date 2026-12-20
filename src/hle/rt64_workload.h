@@ -246,6 +246,7 @@ namespace RT64 {
         struct {
             uint32_t testZIndexCount = 0;
             float ditherNoiseStrength = 1.0f;
+            float consoleGrain = 0.0f;
             hlslpp::float2 texcoordWrapPoint = {};
             bool pipelineWarmUp = false;
         } extended;

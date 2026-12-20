@@ -25,8 +25,19 @@ void PSMain(
     gRenderIndex = vertexRenderIndex;
 #endif
     int2 pixelPosSeed = floor(vertexPosition.xy);
-    uint randomSeed = initRand(FrParams.frameCount, RENDER_INDEX * (pixelPosSeed.y * 65536 + pixelPosSeed.x), 16);
-    const float Range = (7.0f * FrParams.ditherNoiseStrength) / 255.0f;
+    float Range = (7.0f * FrParams.ditherNoiseStrength) / 255.0f;
+    if (FrParams.consoleGrain > 0.0f) {
+        // The console's grain (EnhancementConfiguration::DitherNoise): one value per native pixel, on the native grid
+        // RasterPS aligns texels to, its own for each channel as the RDP's noise dither is.
+        float2 alignedPos = floor(vertexPosition.xy) + float2(FbParams.horizontalMisalignment, 0.0f);
+        pixelPosSeed = int2(floor(alignedPos / max(FbParams.resolutionScale.yy, 1.0f)));
+        Range *= FrParams.consoleGrain;
+    }
+
+    uint pixelSeed = uint(pixelPosSeed.y * 65536 + pixelPosSeed.x);
+    // The console's grain is new each game frame, and the same in the frames interpolated from it (grainFrame, the
+    // workload's): frameCount moves on with each of those, which would draw it new several times a game frame.
+    uint randomSeed = (FrParams.consoleGrain > 0.0f) ? initRand(FrParams.grainFrame ^ (RENDER_INDEX * 0x9E3779B9u), pixelSeed, 16) : initRand(FrParams.frameCount, RENDER_INDEX * pixelSeed, 16);
     resultColor.r = nextRand(randomSeed) * Range;
     resultColor.g = nextRand(randomSeed) * Range;
     resultColor.b = nextRand(randomSeed) * Range;

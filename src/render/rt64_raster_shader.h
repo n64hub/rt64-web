@@ -117,6 +117,7 @@ namespace RT64 {
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubNegativePipeline;
+        std::unique_ptr<RenderPipeline> postBlendDitherNoiseDepthPipelines[3];
         std::mutex firstPipelineMutex;
         std::condition_variable firstPipelineCondition;
         bool pipelinesCreated = false;

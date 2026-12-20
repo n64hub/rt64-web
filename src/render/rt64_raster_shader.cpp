@@ -751,6 +751,20 @@ namespace RT64 {
 
         postBlendDesc.pixelShader = postBlendSubNegativePixelShader.get();
         postBlendDitherNoiseSubNegativePipeline = device->createGraphicsPipeline(postBlendDesc);
+
+        // The same three for a depth-tested draw (EnhancementConfiguration::DitherNoise, the console's grain): only where the draw itself passed its depth test, its
+        // own depth or nearer, writing none.
+        postBlendDesc.depthEnabled = true;
+        postBlendDesc.depthWriteEnabled = false;
+        postBlendDesc.depthFunction = RenderComparisonFunction::LESS_EQUAL;
+        postBlendDesc.pixelShader = postBlendAddPixelShader.get();
+        targetBlend.blendOp = RenderBlendOperation::ADD;
+        postBlendDitherNoiseDepthPipelines[0] = device->createGraphicsPipeline(postBlendDesc);
+        postBlendDesc.pixelShader = postBlendSubPixelShader.get();
+        targetBlend.blendOp = RenderBlendOperation::REV_SUBTRACT;
+        postBlendDitherNoiseDepthPipelines[1] = device->createGraphicsPipeline(postBlendDesc);
+        postBlendDesc.pixelShader = postBlendSubNegativePixelShader.get();
+        postBlendDitherNoiseDepthPipelines[2] = device->createGraphicsPipeline(postBlendDesc);
     }
 
     RasterShaderUber::~RasterShaderUber() {
