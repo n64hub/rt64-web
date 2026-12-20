@@ -922,13 +922,25 @@ namespace RT64 {
             return (mask == 0) ? G_TX_CLAMP : cm;
         };
 
+        // A tile's mask on one axis as it samples (the stored tile's, its period in texels, 0 for none): one the
+        // tile's texcoords never reach, clamped inside a tile no longer than the period, wraps and mirrors nothing, and
+        // samples as none does. Mario Party 3's Story Mode setup draws its character cloud as strips 136 texels wide,
+        // clamped, with a mask of 1024 texels in some game frames and none in others as the cloud flies in and grows:
+        // those strips went unpaired in two game frames of three, and the frames between drew the cloud's body where
+        // the game put it while its puffs slid, the body stepping at the game's rate.
+        auto sampledMask = [](int mask, int cm, float ul, float lr) {
+            const float texels = (lr - ul) / 4.0f + 1.0f;
+            return ((mask != 0) && (cm & G_TX_CLAMP) && (float(mask) >= texels)) ? 0 : mask;
+        };
+
         // The same textures, whatever the rect's size and scale; a tile copy's by what it holds, not by its ID, and a raw
         // TMEM tile's by what its texcoords sample of TMEM where it has that hash (DrawCallTile::sampledHash). Each call's
         // tiles are its own frame's: aData's for a, bData's for b (sameTiles() is a rect of this frame against one of the
         // frame before, sameLookNow() two of this frame). Two of this frame looked up as one of each read b's tiles past
         // the end of the frame before's when this frame had more: Excitebike 64's Canyon Chasm at 4K and 120 Hz crashed
         // there 15 s into its race in one run in six, and the game froze behind the crash. The fields the RDP doesn't
-        // read for them are left out: the mirror bit (sampledAddressing), and the palette but for a 4-bit texture drawn
+        // read for them are left out: the mirror bit (sampledAddressing), a mask a clamped tile never reaches
+        // (sampledMask), and the palette but for a 4-bit texture drawn
         // through the TLUT (an 8-bit one indexes the whole TLUT, a wider one none, and with the TLUT off a 4-bit one is
         // its own colour or intensity). Mario Party 3's title picture, 32-bit, sets palette 1 on the frame it starts
         // zooming in and 0 before, and Mario Party 2's MISS! banner draws its outline, a 4-bit intensity picture, with
@@ -959,12 +971,16 @@ namespace RT64 {
                     (((ca.sampledHash != 0) ? ca.sampledHash : ca.tmemHashOrID) == ((cb.sampledHash != 0) ? cb.sampledHash : cb.tmemHashOrID));
                 const interop::RDPTile &ta = aData.rdpTiles[a.tileIndex + t];
                 const interop::RDPTile &tb = bData.rdpTiles[b.tileIndex + t];
+                const int aMasks = sampledMask(ta.masks, ta.cms, ta.uls, ta.lrs);
+                const int aMaskt = sampledMask(ta.maskt, ta.cmt, ta.ult, ta.lrt);
+                const int bMasks = sampledMask(tb.masks, tb.cms, tb.uls, tb.lrs);
+                const int bMaskt = sampledMask(tb.maskt, tb.cmt, tb.ult, tb.lrt);
                 if (!sameTexels ||
                     (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (a.otherMode.textLUT() != b.otherMode.textLUT()) ||
                     ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
-                    (ta.masks != tb.masks) || (ta.maskt != tb.maskt) ||
-                    (sampledAddressing(ta.cms, ta.masks) != sampledAddressing(tb.cms, tb.masks)) ||
-                    (sampledAddressing(ta.cmt, ta.maskt) != sampledAddressing(tb.cmt, tb.maskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
+                    (aMasks != bMasks) || (aMaskt != bMaskt) ||
+                    (sampledAddressing(ta.cms, aMasks) != sampledAddressing(tb.cms, bMasks)) ||
+                    (sampledAddressing(ta.cmt, aMaskt) != sampledAddressing(tb.cmt, bMaskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
                     (ta.uls != tb.uls) || (ta.ult != tb.ult) || (ta.lrs != tb.lrs) || (ta.lrt != tb.lrt))
                 {
                     return false;
