@@ -205,15 +205,13 @@ namespace RT64 {
         dummyDepthTarget.reset();
     }
     
-    void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, float consoleGrain, uint32_t grainFrame, const RenderMultisampling &multisampling) {
+    void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, const RenderMultisampling &multisampling) {
         instanceDrawCallVector.clear();
         hitGroupVector.clear();
         renderIndicesVector.clear();
         rspSmoothNormalVector.clear();
         frameParams.viewUbershaders = ubershadersVisible;
         frameParams.ditherNoiseStrength = ditherNoiseStrength;
-        frameParams.consoleGrain = std::max(consoleGrain, 0.0f);
-        frameParams.grainFrame = grainFrame;
         framebufferCount = 0;
 
         // Create dummy color target if it hasn't been created yet.
@@ -1602,6 +1600,11 @@ namespace RT64 {
             postBlendDitherNoiseDepthPipelines[i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
         }
 
+        // The console's grain this workload draws (EnhancementConfiguration::DitherNoise), new each game frame: seeded by the
+        // workload's id, the same in each frame interpolated from it.
+        frameParams.consoleGrain = std::max(p.curWorkload->extended.consoleGrain, 0.0f);
+        frameParams.grainFrame = uint32_t(p.curWorkload->workloadId);
+
         // Make a new render target draw call.
         RenderTargetDrawCall &targetDrawCall = framebuffer.renderTargetDrawCall;
         const DrawData &drawData = p.curWorkload->drawData;
@@ -2065,6 +2068,18 @@ namespace RT64 {
                         triangles.postBlendDitherNoise = false;
                         triangles.postBlendDitherNoiseDepth = false;
 
+                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
+                        // orthographic, raw triangles) as much as the rects below, so with it on they get the noise passes
+                        // too, depth-tested ones through the pipelines that test depth.
+                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && (proj.type != Projection::Type::Rectangle) &&
+                            (instanceDrawCall.type != InstanceDrawCall::Type::Unknown) && (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE))
+                        {
+                            triangles.postBlendDitherNoise = true;
+                            triangles.postBlendDitherNoiseDepth = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() &&
+                                (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
+                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
+                        }
+
                         float invRatioScale = 1.0f / aspectRatioScale;
                         float horizontalMisalignment = 0.0f;
                         switch (proj.type) {
@@ -2244,18 +2259,6 @@ namespace RT64 {
                         case Projection::Type::None:
                         default:
                             break;
-                        }
-
-                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
-                        // orthographic, raw triangles) as much as the rects above, so with it on they get the noise
-                        // passes too, depth-tested ones through the pipelines that test depth.
-                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && (proj.type != Projection::Type::Rectangle) &&
-                            (instanceDrawCall.type != InstanceDrawCall::Type::Unknown) && (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE))
-                        {
-                            triangles.postBlendDitherNoise = true;
-                            triangles.postBlendDitherNoiseDepth = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() &&
-                                (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
-                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
                         }
 
                         // Scissor aspect can override the scaling determined by the draw call.
