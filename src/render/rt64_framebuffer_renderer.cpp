@@ -181,6 +181,8 @@ namespace RT64 {
         frameParams.frameCount = 0;
         frameParams.viewUbershaders = false;
         frameParams.ditherNoiseStrength = 1.0f;
+        frameParams.consoleGrain = 0.0f;
+        frameParams.grainFrame = 0;
 
         shaderUploader = std::make_unique<BufferUploader>(worker->device);
         descCommonSet = std::make_unique<FramebufferRendererDescriptorCommonSet>(shaderLibrary->samplerLibrary, worker->device->getCapabilities().raytracing, worker->device);
@@ -203,13 +205,15 @@ namespace RT64 {
         dummyDepthTarget.reset();
     }
     
-    void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, const RenderMultisampling &multisampling) {
+    void FramebufferRenderer::resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, float consoleGrain, uint32_t grainFrame, const RenderMultisampling &multisampling) {
         instanceDrawCallVector.clear();
         hitGroupVector.clear();
         renderIndicesVector.clear();
         rspSmoothNormalVector.clear();
         frameParams.viewUbershaders = ubershadersVisible;
         frameParams.ditherNoiseStrength = ditherNoiseStrength;
+        frameParams.consoleGrain = std::max(consoleGrain, 0.0f);
+        frameParams.grainFrame = grainFrame;
         framebufferCount = 0;
 
         // Create dummy color target if it hasn't been created yet.
@@ -748,14 +752,15 @@ namespace RT64 {
 
                 // Simulate dither noise.
                 if (triangles.postBlendDitherNoise) {
+                    const bool depth = triangles.postBlendDitherNoiseDepth;
                     if (triangles.postBlendDitherNoiseNegative) {
-                        worker->commandList->setPipeline(postBlendDitherNoiseSubNegativePipeline);
+                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[2] : postBlendDitherNoiseSubNegativePipeline);
                     }
                     else {
-                        worker->commandList->setPipeline(postBlendDitherNoiseAddPipeline);
+                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[0] : postBlendDitherNoiseAddPipeline);
                         drawCallTriangles(drawCall);
 
-                        worker->commandList->setPipeline(postBlendDitherNoiseSubPipeline);
+                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[1] : postBlendDitherNoiseSubPipeline);
                     }
 
                     drawCallTriangles(drawCall);
@@ -1593,6 +1598,9 @@ namespace RT64 {
         postBlendDitherNoiseAddPipeline = rasterShaderUber->postBlendDitherNoiseAddPipeline.get();
         postBlendDitherNoiseSubPipeline = rasterShaderUber->postBlendDitherNoiseSubPipeline.get();
         postBlendDitherNoiseSubNegativePipeline = rasterShaderUber->postBlendDitherNoiseSubNegativePipeline.get();
+        for (int i = 0; i < 3; i++) {
+            postBlendDitherNoiseDepthPipelines[i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
+        }
 
         // Make a new render target draw call.
         RenderTargetDrawCall &targetDrawCall = framebuffer.renderTargetDrawCall;
@@ -2042,6 +2050,7 @@ namespace RT64 {
                         triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
                         triangles.postBlendDitherNoise = false;
+                        triangles.postBlendDitherNoiseDepth = false;
 
                         float invRatioScale = 1.0f / aspectRatioScale;
                         float horizontalMisalignment = 0.0f;
@@ -2202,7 +2211,13 @@ namespace RT64 {
                             if (p.postBlendNoise) {
                                 // Indicate if post blend dither noise should be applied.
                                 bool rgbDitherNoise = (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE);
-                                triangles.postBlendDitherNoise = rgbDitherNoise && !call.shaderDesc.otherMode.zCmp() && !call.shaderDesc.otherMode.zUpd();
+                                // With the console's grain (EnhancementConfiguration::DitherNoise), a depth-tested rect too, its noise
+                                // passes tested as the draw itself is (getPipeline's test), so they cover only what it drew. Without
+                                // it, as upstream: only rects that neither test nor write depth.
+                                const bool depthTested = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() && (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
+                                const bool upstreamNoise = !call.shaderDesc.otherMode.zCmp() && !call.shaderDesc.otherMode.zUpd();
+                                triangles.postBlendDitherNoise = rgbDitherNoise && ((frameParams.consoleGrain > 0.0f) || upstreamNoise);
+                                triangles.postBlendDitherNoiseDepth = depthTested && (frameParams.consoleGrain > 0.0f);
                                 triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
                             }
 
@@ -2216,6 +2231,18 @@ namespace RT64 {
                         case Projection::Type::None:
                         default:
                             break;
+                        }
+
+                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
+                        // orthographic, raw triangles) as much as the rects above, so with it on they get the noise
+                        // passes too, depth-tested ones through the pipelines that test depth.
+                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && (proj.type != Projection::Type::Rectangle) &&
+                            (instanceDrawCall.type != InstanceDrawCall::Type::Unknown) && (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE))
+                        {
+                            triangles.postBlendDitherNoise = true;
+                            triangles.postBlendDitherNoiseDepth = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() &&
+                                (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
+                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
                         }
 
                         triangles.scissor = convertFixedRect(call.callDesc.scissorRect, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, int32_t(horizontalMisalignment), call.callDesc.scissorLeftOrigin, call.callDesc.scissorRightOrigin);

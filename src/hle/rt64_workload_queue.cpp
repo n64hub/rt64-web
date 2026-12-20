@@ -964,7 +964,7 @@ namespace RT64 {
             // Add all framebuffer pairs to the framebuffer renderer and setup the operations.
             scratchFbChangePool.reset();
             fbManager.resetOperations();
-            framebufferRenderer->resetFramebuffers(ext.workloadGraphicsWorker, ubershadersVisible, workload.extended.ditherNoiseStrength, targetManager.multisampling);
+            framebufferRenderer->resetFramebuffers(ext.workloadGraphicsWorker, ubershadersVisible, workload.extended.ditherNoiseStrength, workload.extended.consoleGrain, uint32_t(workload.workloadId), targetManager.multisampling);
 
 #       if RT_ENABLED
             if (workloadConfig.raytracingEnabled) {
