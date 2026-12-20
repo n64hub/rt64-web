@@ -945,8 +945,11 @@ namespace RT64 {
         // its own colour or intensity). Mario Party 3's title picture, 32-bit, sets palette 1 on the frame it starts
         // zooming in and 0 before, and Mario Party 2's MISS! banner draws its outline, a 4-bit intensity picture, with
         // palette 1 in some game frames and 0 in others as it zooms: those outline strips went unpaired while the fill
-        // inside them grew, the outline a step ahead of the letters in the frame between.
-        auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
+        // inside them grew, the outline a step ahead of the letters in the frame between. With fromTileStart, a tile's
+        // window may start elsewhere in each frame, as long as it is as wide and tall and every tile's moved alike: the
+        // RDP samples a texcoord less the tile's start, so texcoords compared from that start (tileStart) sample the
+        // same texels where they meet.
+        auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData, bool fromTileStart = false) {
             if (a.tileCount != b.tileCount) {
                 return false;
             }
@@ -980,9 +983,21 @@ namespace RT64 {
                     ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
                     (aMasks != bMasks) || (aMaskt != bMaskt) ||
                     (sampledAddressing(ta.cms, aMasks) != sampledAddressing(tb.cms, bMasks)) ||
-                    (sampledAddressing(ta.cmt, aMaskt) != sampledAddressing(tb.cmt, bMaskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt) ||
-                    (ta.uls != tb.uls) || (ta.ult != tb.ult) || (ta.lrs != tb.lrs) || (ta.lrt != tb.lrt))
+                    (sampledAddressing(ta.cmt, aMaskt) != sampledAddressing(tb.cmt, bMaskt)) || (ta.shifts != tb.shifts) || (ta.shiftt != tb.shiftt))
                 {
+                    return false;
+                }
+
+                if (fromTileStart) {
+                    const interop::RDPTile &firstA = aData.rdpTiles[a.tileIndex];
+                    const interop::RDPTile &firstB = bData.rdpTiles[b.tileIndex];
+                    if (((ta.lrs - ta.uls) != (tb.lrs - tb.uls)) || ((ta.lrt - ta.ult) != (tb.lrt - tb.ult)) ||
+                        ((ta.uls - tb.uls) != (firstA.uls - firstB.uls)) || ((ta.ult - tb.ult) != (firstA.ult - firstB.ult)))
+                    {
+                        return false;
+                    }
+                }
+                else if ((ta.uls != tb.uls) || (ta.ult != tb.ult) || (ta.lrs != tb.lrs) || (ta.lrt != tb.lrt)) {
                     return false;
                 }
             }
@@ -1249,6 +1264,19 @@ namespace RT64 {
 #       endif
         };
 
+        // Where a call's first tile starts, in its texcoords: the RDP samples a texcoord times the tile's shift less its
+        // start (10.2 in the tile, a texel a 4).
+        auto tileStart = [](const DrawCall &call, const DrawData &data, uint32_t axis) {
+            if ((call.tileCount == 0) || (call.tileIndex >= data.rdpTiles.size())) {
+                return 0.0f;
+            }
+
+            const interop::RDPTile &tile = data.rdpTiles[call.tileIndex];
+            const float shift = (axis == 0) ? tile.shifts : tile.shiftt;
+            const float start = ((axis == 0) ? tile.uls : tile.ult) / 4.0f;
+            return (shift > 0.0f) ? (start / shift) : start;
+        };
+
         // The same texels at its corners, within a texel each way: the least and most texcoord over its vertices
         // (cornerTexcoords). Or, with either, the same at one of the two each way: the same glyph of a font page, a
         // pixel wider or narrower as the game rounds where it lands or cut at one edge, where another glyph of the page
@@ -1273,7 +1301,9 @@ namespace RT64 {
             cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs, !atScale);
             cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs, !atScale);
             for (uint32_t axis = 0; axis < 2; axis++) {
-                const float aMin = aMins[axis], aMax = aMaxs[axis], bMin = bMins[axis], bMax = bMaxs[axis];
+                const float aStart = atScale ? tileStart(*a.call, curData, axis) : 0.0f;
+                const float bStart = atScale ? tileStart(*b.call, prevData, axis) : 0.0f;
+                const float aMin = aMins[axis] - aStart, aMax = aMaxs[axis] - aStart, bMin = bMins[axis] - bStart, bMax = bMaxs[axis] - bStart;
                 float within = 1.0f;
                 if (atScale) {
                     const int32_t aStep = abs(int32_t((axis == 0) ? a.call->rectDsdx : a.call->rectDtdy));
@@ -2264,7 +2294,12 @@ namespace RT64 {
         // zoom moves a rect's edges far where its centre stays. Mario Party 3's title picture zooms in from 211 pixels
         // wide to 590 in a game frame, about its middle, each strip's left edge 189 pixels farther left, more than half
         // the scissor (withinHalfScissor's test of a rect's corner): its strips went unpaired, and the frame between
-        // drew the picture at its new size, held for a present as the game's frame came.
+        // drew the picture at its new size, held for a present as the game's frame came. Its tiles and corners are
+        // compared from the tile's start (sameTilesIn's fromTileStart): a rect paired here is drawn with its own
+        // texcoords and tiles, its texture stretched across where it is drawn between, so only the texels it samples
+        // matter. The same setup's level cloud starts each puff's tile, 47 texels wide, somewhere else every game frame
+        // (27 texels in, then 54) with the puff's texcoords moved alike, the same texels sampled: those puffs went
+        // unpaired while the cloud slid in, the puffs stepping at the game's rate.
         auto centreMovedLess = [](const DrawCall &a, const DrawCall &b) {
             const int32_t side = std::max(std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly),
                 std::max(b.gameRect.lrx - b.gameRect.ulx, b.gameRect.lry - b.gameRect.uly));
@@ -2292,7 +2327,7 @@ namespace RT64 {
                 const DrawCall &prevCall = *prevRects[j].call;
                 const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
                 if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
-                    !sameTiles(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], false, true))
+                    !sameTilesIn(curCall, curData, prevCall, prevData, true) || !sameCorners(curRects[r], prevRects[j], false, true))
                 {
                     continue;
                 }
