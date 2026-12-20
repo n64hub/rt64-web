@@ -1596,14 +1596,6 @@ namespace RT64 {
         postBlendDitherNoiseAddPipeline = rasterShaderUber->postBlendDitherNoiseAddPipeline.get();
         postBlendDitherNoiseSubPipeline = rasterShaderUber->postBlendDitherNoiseSubPipeline.get();
         postBlendDitherNoiseSubNegativePipeline = rasterShaderUber->postBlendDitherNoiseSubNegativePipeline.get();
-        for (int i = 0; i < 3; i++) {
-            postBlendDitherNoiseDepthPipelines[i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
-        }
-
-        // The console's grain this workload draws (EnhancementConfiguration::DitherNoise), new each game frame: seeded by the
-        // workload's id, the same in each frame interpolated from it.
-        frameParams.consoleGrain = std::max(p.curWorkload->extended.consoleGrain, 0.0f);
-        frameParams.grainFrame = uint32_t(p.curWorkload->workloadId);
 
         // Make a new render target draw call.
         RenderTargetDrawCall &targetDrawCall = framebuffer.renderTargetDrawCall;
@@ -1629,6 +1621,15 @@ namespace RT64 {
         const uint32_t vertexCount = drawData.vertexCount();
         const uint32_t indexCount = uint32_t(drawData.faceIndices.size());
         const uint32_t rawTriVertexCount = drawData.rawTriVertexCount();
+
+        // The console's grain this workload draws (EnhancementConfiguration::DitherNoise), new each game frame: seeded by the
+        // workload's id, the same in each frame interpolated from it. Its passes test depth as a 3D draw did.
+        frameParams.consoleGrain = std::max(p.curWorkload->extended.consoleGrain, 0.0f);
+        frameParams.grainFrame = uint32_t(p.curWorkload->workloadId);
+        for (int i = 0; i < 3; i++) {
+            postBlendDitherNoiseDepthPipelines[i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
+        }
+
         vertexInputSlots[0] = RenderInputSlot(0, PosStride);
         vertexInputSlots[1] = RenderInputSlot(1, TcStride);
         vertexInputSlots[2] = RenderInputSlot(2, ColStride);
@@ -2066,19 +2067,6 @@ namespace RT64 {
                         triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
                         triangles.postBlendDitherNoise = false;
-                        triangles.postBlendDitherNoiseDepth = false;
-
-                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
-                        // orthographic, raw triangles) as much as the rects below, so with it on they get the noise passes
-                        // too, depth-tested ones through the pipelines that test depth.
-                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && (proj.type != Projection::Type::Rectangle) &&
-                            (instanceDrawCall.type != InstanceDrawCall::Type::Unknown) && (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE))
-                        {
-                            triangles.postBlendDitherNoise = true;
-                            triangles.postBlendDitherNoiseDepth = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() &&
-                                (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
-                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
-                        }
 
                         float invRatioScale = 1.0f / aspectRatioScale;
                         float horizontalMisalignment = 0.0f;
@@ -2240,12 +2228,10 @@ namespace RT64 {
                                 // Indicate if post blend dither noise should be applied.
                                 bool rgbDitherNoise = (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE);
                                 // With the console's grain (EnhancementConfiguration::DitherNoise), a depth-tested rect too, its noise
-                                // passes tested as the draw itself is (getPipeline's test), so they cover only what it drew. Without
-                                // it, as upstream: only rects that neither test nor write depth.
-                                const bool depthTested = (call.shaderDesc.otherMode.cycleType() != G_CYC_COPY) && call.shaderDesc.otherMode.zCmp() && (call.shaderDesc.otherMode.zMode() != ZMODE_DEC);
+                                // passes tested as the draw itself is (below). Without it, as upstream: only rects that neither test
+                                // nor write depth.
                                 const bool upstreamNoise = !call.shaderDesc.otherMode.zCmp() && !call.shaderDesc.otherMode.zUpd();
                                 triangles.postBlendDitherNoise = rgbDitherNoise && ((frameParams.consoleGrain > 0.0f) || upstreamNoise);
-                                triangles.postBlendDitherNoiseDepth = depthTested && (frameParams.consoleGrain > 0.0f);
                                 triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
                             }
 
@@ -2280,6 +2266,20 @@ namespace RT64 {
                             triangles.scissor = viewportScissorIntersection(viewportClip, triangles.scissor);
                         }
                         
+                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
+                        // orthographic, raw triangles) as much as the rects above, so with it on they get the noise passes too.
+                        // A depth-tested draw's passes test depth as it did (getPipeline's test), so they cover only what it drew.
+                        const interop::OtherMode grainMode = call.shaderDesc.otherMode;
+                        const bool grain3D = (proj.type == Projection::Type::Perspective) || (proj.type == Projection::Type::Orthographic) ||
+                            (proj.type == Projection::Type::Triangle);
+                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && grain3D && (grainMode.rgbDither() == G_CD_NOISE)) {
+                            triangles.postBlendDitherNoise = true;
+                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
+                        }
+
+                        triangles.postBlendDitherNoiseDepth = triangles.postBlendDitherNoise && (frameParams.consoleGrain > 0.0f) &&
+                            (grainMode.cycleType() != G_CYC_COPY) && grainMode.zCmp() && (grainMode.zMode() != ZMODE_DEC);
+
                         // RT64_FRAME_DUMP's draws.bin: where the call drew, placed as it is drawn.
                         FrameDump *frameDump = FrameDump::get();
                         if ((frameDump != nullptr) && (instanceDrawCall.type != InstanceDrawCall::Type::Unknown)) {
