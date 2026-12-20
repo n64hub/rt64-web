@@ -743,6 +743,19 @@ namespace RT64 {
         targetBlend.dstBlendAlpha = RenderBlend::ONE;
         targetBlend.blendOpAlpha = RenderBlendOperation::ADD;
 
+        // The same three passes for a depth-tested draw (EnhancementConfiguration::DitherNoise, the console's grain): only where
+        // the draw itself passed its depth test, its own depth or nearer, writing none.
+        RenderGraphicsPipelineDesc depthDesc = postBlendDesc;
+        depthDesc.depthEnabled = true;
+        depthDesc.depthWriteEnabled = false;
+        depthDesc.depthFunction = RenderComparisonFunction::LESS_EQUAL;
+        postBlendDitherNoiseDepthPipelines[0] = device->createGraphicsPipeline(depthDesc);
+        depthDesc.pixelShader = postBlendSubPixelShader.get();
+        depthDesc.renderTargetBlend[0].blendOp = RenderBlendOperation::REV_SUBTRACT;
+        postBlendDitherNoiseDepthPipelines[1] = device->createGraphicsPipeline(depthDesc);
+        depthDesc.pixelShader = postBlendSubNegativePixelShader.get();
+        postBlendDitherNoiseDepthPipelines[2] = device->createGraphicsPipeline(depthDesc);
+
         postBlendDitherNoiseAddPipeline = device->createGraphicsPipeline(postBlendDesc);
 
         postBlendDesc.pixelShader = postBlendSubPixelShader.get();
@@ -751,20 +764,6 @@ namespace RT64 {
 
         postBlendDesc.pixelShader = postBlendSubNegativePixelShader.get();
         postBlendDitherNoiseSubNegativePipeline = device->createGraphicsPipeline(postBlendDesc);
-
-        // The same three for a depth-tested draw (EnhancementConfiguration::DitherNoise, the console's grain): only where the draw itself passed its depth test, its
-        // own depth or nearer, writing none.
-        postBlendDesc.depthEnabled = true;
-        postBlendDesc.depthWriteEnabled = false;
-        postBlendDesc.depthFunction = RenderComparisonFunction::LESS_EQUAL;
-        postBlendDesc.pixelShader = postBlendAddPixelShader.get();
-        targetBlend.blendOp = RenderBlendOperation::ADD;
-        postBlendDitherNoiseDepthPipelines[0] = device->createGraphicsPipeline(postBlendDesc);
-        postBlendDesc.pixelShader = postBlendSubPixelShader.get();
-        targetBlend.blendOp = RenderBlendOperation::REV_SUBTRACT;
-        postBlendDitherNoiseDepthPipelines[1] = device->createGraphicsPipeline(postBlendDesc);
-        postBlendDesc.pixelShader = postBlendSubNegativePixelShader.get();
-        postBlendDitherNoiseDepthPipelines[2] = device->createGraphicsPipeline(postBlendDesc);
     }
 
     RasterShaderUber::~RasterShaderUber() {

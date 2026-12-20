@@ -87,7 +87,6 @@ namespace RT64 {
         RenderPipeline *postBlendDitherNoiseAddPipeline = nullptr;
         RenderPipeline *postBlendDitherNoiseSubPipeline = nullptr;
         RenderPipeline *postBlendDitherNoiseSubNegativePipeline = nullptr;
-        RenderPipeline *postBlendDitherNoiseDepthPipelines[3] = {};
         std::unique_ptr<FramebufferRendererDescriptorCommonSet> descCommonSet;
         std::unique_ptr<FramebufferRendererDescriptorTextureSet> descTextureSet;
         std::unique_ptr<RenderTexture> dummyColorTarget;
@@ -169,6 +168,9 @@ namespace RT64 {
         std::vector<BufferUploader *> pendingUploaders;
         uint32_t framebufferCount = 0;
 
+        // The dither noise passes of a depth-tested draw (RasterShaderUber's), for the console's grain.
+        RenderPipeline *postBlendDitherNoiseDepthPipelines[3] = {};
+
         struct DrawParams {
             RenderWorker *worker;
             RenderFramebufferStorage *fbStorage;
@@ -199,7 +201,7 @@ namespace RT64 {
 
         FramebufferRenderer(RenderWorker *worker, bool rtSupport, UserConfiguration::GraphicsAPI graphicsAPI, const ShaderLibrary *shaderLibrary);
         ~FramebufferRenderer();
-        void resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, float consoleGrain, uint32_t grainFrame, const RenderMultisampling &multisampling);
+        void resetFramebuffers(RenderWorker *worker, bool ubershadersVisible, float ditherNoiseStrength, const RenderMultisampling &multisampling);
         void updateTextureCache(TextureCache *textureCache);
         void createGPUTiles(const DrawCallTile *callTiles, uint32_t callTileCount, interop::GPUTile *dstGPUTiles, const FramebufferManager *fbManager, TextureCache *textureCache, uint64_t submissionFrame);
         uint32_t getDestinationIndex();
