@@ -117,6 +117,10 @@ namespace RT64 {
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubNegativePipeline;
+
+        // The three dither noise passes for a depth-tested draw (the console's grain).
+        std::unique_ptr<RenderPipeline> postBlendDitherNoiseDepthPipelines[3];
+
         std::mutex firstPipelineMutex;
         std::condition_variable firstPipelineCondition;
         bool pipelinesCreated = false;
@@ -125,9 +129,6 @@ namespace RT64 {
         std::vector<std::unique_ptr<std::thread>> pipelineThreads;
         std::unique_ptr<RenderShader> vertexShader;
         std::unique_ptr<RenderShader> pixelShader;
-
-        // The three dither noise passes for a depth-tested draw (the console's grain).
-        std::unique_ptr<RenderPipeline> postBlendDitherNoiseDepthPipelines[3];
 
         RasterShaderUber(RenderDevice *device, RenderShaderFormat shaderFormat, const RenderMultisampling &multisampling, const ShaderLibrary *shaderLibrary, uint32_t threadCount);
         ~RasterShaderUber();

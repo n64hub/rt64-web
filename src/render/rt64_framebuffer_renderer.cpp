@@ -579,6 +579,16 @@ namespace RT64 {
 
         uint32_t firstInstance = 0;
         auto drawCallTriangles = [&](const InstanceDrawCall &drawCall) {
+            // The dither noise passes the loop below draws after this call ("Simulate dither noise"): depth-tested as the
+            // call was when the console's grain says so (InstanceDrawCall::triangles.postBlendDitherNoiseDepth), else
+            // upstream's. Here rather than in the loop, whose lines game ports' own patches change.
+            if (drawCall.triangles.postBlendDitherNoise) {
+                RenderPipeline *const *passes = postBlendDitherNoisePasses[drawCall.triangles.postBlendDitherNoiseDepth ? 1 : 0];
+                postBlendDitherNoiseAddPipeline = passes[0];
+                postBlendDitherNoiseSubPipeline = passes[1];
+                postBlendDitherNoiseSubNegativePipeline = passes[2];
+            }
+
 #       if RT64_COPLANAR_OVERLAYS
             // A coplanar overlay's depth range ends its overlay depth short of the one the loop below set, so it draws
             // that much nearer at the far end and less the nearer the camera (RT64_COPLANAR_OVERLAYS), and that range is
@@ -750,15 +760,14 @@ namespace RT64 {
 
                 // Simulate dither noise.
                 if (triangles.postBlendDitherNoise) {
-                    const bool depth = triangles.postBlendDitherNoiseDepth;
                     if (triangles.postBlendDitherNoiseNegative) {
-                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[2] : postBlendDitherNoiseSubNegativePipeline);
+                        worker->commandList->setPipeline(postBlendDitherNoiseSubNegativePipeline);
                     }
                     else {
-                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[0] : postBlendDitherNoiseAddPipeline);
+                        worker->commandList->setPipeline(postBlendDitherNoiseAddPipeline);
                         drawCallTriangles(drawCall);
 
-                        worker->commandList->setPipeline(depth ? postBlendDitherNoiseDepthPipelines[1] : postBlendDitherNoiseSubPipeline);
+                        worker->commandList->setPipeline(postBlendDitherNoiseSubPipeline);
                     }
 
                     drawCallTriangles(drawCall);
@@ -1626,8 +1635,11 @@ namespace RT64 {
         // workload's id, the same in each frame interpolated from it. Its passes test depth as a 3D draw did.
         frameParams.consoleGrain = std::max(p.curWorkload->extended.consoleGrain, 0.0f);
         frameParams.grainFrame = uint32_t(p.curWorkload->workloadId);
+        postBlendDitherNoisePasses[0][0] = postBlendDitherNoiseAddPipeline;
+        postBlendDitherNoisePasses[0][1] = postBlendDitherNoiseSubPipeline;
+        postBlendDitherNoisePasses[0][2] = postBlendDitherNoiseSubNegativePipeline;
         for (int i = 0; i < 3; i++) {
-            postBlendDitherNoiseDepthPipelines[i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
+            postBlendDitherNoisePasses[1][i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
         }
 
         vertexInputSlots[0] = RenderInputSlot(0, PosStride);
