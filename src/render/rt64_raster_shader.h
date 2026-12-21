@@ -114,13 +114,13 @@ namespace RT64 {
         static const uint64_t RasterPSLibraryHash;
 
         std::unique_ptr<RenderPipeline> pipelines[8];
-        std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
-        std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
-        std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubNegativePipeline;
 
         // The three dither noise passes for a depth-tested draw (the console's grain).
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseDepthPipelines[3];
 
+        std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
+        std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
+        std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubNegativePipeline;
         std::mutex firstPipelineMutex;
         std::condition_variable firstPipelineCondition;
         bool pipelinesCreated = false;
