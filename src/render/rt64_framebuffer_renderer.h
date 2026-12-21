@@ -168,8 +168,9 @@ namespace RT64 {
         std::vector<BufferUploader *> pendingUploaders;
         uint32_t framebufferCount = 0;
 
-        // The dither noise passes of a depth-tested draw (RasterShaderUber's), for the console's grain.
-        RenderPipeline *postBlendDitherNoiseDepthPipelines[3] = {};
+        // The dither noise passes (add, subtract, subtract negative): [0] upstream's, [1] a depth-tested draw's for the
+        // console's grain (RasterShaderUber's). drawCallTriangles() picks a call's into the three above.
+        RenderPipeline *postBlendDitherNoisePasses[2][3] = {};
 
         struct DrawParams {
             RenderWorker *worker;
