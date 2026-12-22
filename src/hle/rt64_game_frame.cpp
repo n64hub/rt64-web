@@ -2861,6 +2861,108 @@ namespace RT64 {
             curNextPicture[r] = true;
         }
 
+        // A textured rect still unpaired that is by its texcoords the same strip of a picture as a rect of the frame
+        // before that nothing paired with, the one and only so either way, is that strip, its texture cut a texel or a
+        // few wider or narrower: across the strip, the same rows (or columns) and texcoords, along it, the texcoord it
+        // begins at within a texel, as many texels within one and a half, less than a quarter of its length away, at
+        // the same scale; where one end of it is cut in either frame (its texcoord moved there and not at the other end,
+        // the cut one's texels inside the other's), the texcoord and the place of its other end alone, as the game cuts
+        // its texture there. It is drawn between where it was and here, each edge from its own, with this frame's
+        // texels, as the next picture of a sprite is (above). Mario Party 3's Ridiculous Relay draws its scenery as
+        // columns of a looping picture, each its own texture, and the column that begins the picture anew is loaded a
+        // texel wider or narrower every game frame as its width rounds, and the column it cuts at the lower screen's
+        // left, 20 pixels past the 4:3 picture and well inside the scissor, a few texels narrower as it crosses there:
+        // of another look and size than the one before it, each paired with nothing, was drawn where the game put it,
+        // and jumped ahead of its layer in the frames between, and the column beside it, whose place the one before it
+        // still held unpaired, was taken for a new one and held (n64hub/mario-party-3-recomp#467).
+        auto stripSpan = [](const DrawData &data, uint32_t rawVertex, float *span) {
+            const float *tc = &data.triTcFloats[rawVertex * 2];
+            span[0] = span[2] = tc[0];
+            span[1] = span[3] = tc[1];
+            for (uint32_t v = 1; v < 6; v++) {
+                span[0] = std::min(span[0], tc[v * 2 + 0]);
+                span[1] = std::min(span[1], tc[v * 2 + 1]);
+                span[2] = std::max(span[2], tc[v * 2 + 0]);
+                span[3] = std::max(span[3], tc[v * 2 + 1]);
+            }
+        };
+
+        auto sameStrip = [&](const RectCall &cr, const RectCall &pr) {
+            const DrawCall &c = *cr.call;
+            const DrawCall &p = *pr.call;
+            if ((c.rectDsdx != p.rectDsdx) || (c.rectDtdy != p.rectDtdy) || (c.rectDsdx <= 0) || (c.rectDtdy <= 0)) {
+                return false;
+            }
+
+            float cs[4], ps[4];
+            stripSpan(curData, cr.rawVertex, cs);
+            stripSpan(prevData, pr.rawVertex, ps);
+            // Along it: the texcoord it begins at and its length, or, where one end's texcoord moved and the other's
+            // did not, one end cut in one frame or both: the cut one's texels inside the other's, its other end's
+            // texcoord and place.
+            auto alongIs = [&](uint32_t a, int32_t cul, int32_t clr, int32_t pul, int32_t plr) {
+                const int32_t length = clr - cul;
+                const bool loSame = (fabsf(cs[a] - ps[a]) <= 1.0f);
+                const bool hiSame = (fabsf(cs[a + 2] - ps[a + 2]) <= 1.0f);
+                if (loSame && (fabsf((cs[a + 2] - cs[a]) - (ps[a + 2] - ps[a])) <= 1.5f)) {
+                    return (abs(pul - cul) * 4) < length;
+                }
+
+                if (loSame == hiSame) {
+                    return false;
+                }
+
+                const bool curShorter = (cs[a + 2] - cs[a]) < (ps[a + 2] - ps[a]);
+                const float *cut = curShorter ? cs : ps;
+                const float *whole = curShorter ? ps : cs;
+                const bool inside = hiSame ? (cut[a] > whole[a]) : (cut[a + 2] < whole[a + 2]);
+                return inside && ((abs(hiSame ? (plr - clr) : (pul - cul)) * 4) < length);
+            };
+
+            const FixedRect &cg = c.gameRect;
+            const FixedRect &pg = p.gameRect;
+            const FixedRect &cb = c.rect, &pb = p.rect;
+            const bool column = (cg.uly == pg.uly) && (cg.lry == pg.lry) && (fabsf(cs[1] - ps[1]) <= 0.25f) && (fabsf(cs[3] - ps[3]) <= 0.25f) &&
+                alongIs(0, cb.ulx, cb.lrx, pb.ulx, pb.lrx);
+            const bool row = (cg.ulx == pg.ulx) && (cg.lrx == pg.lrx) && (fabsf(cs[0] - ps[0]) <= 0.25f) && (fabsf(cs[2] - ps[2]) <= 0.25f) &&
+                alongIs(1, cb.uly, cb.lry, pb.uly, pb.lry);
+            return column || row;
+        };
+
+        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
+            if ((curFound[r] < prevRects.size()) || curInRow[r] || curNextPicture[r]) {
+                continue;
+            }
+
+            size_t strip = prevRects.size();
+            bool alone = true;
+            for (size_t j = 0; (j < prevRects.size()) && alone; j++) {
+                if (!prevUsed[j] && sameStrip(curRects[r], prevRects[j])) {
+                    alone = (strip == prevRects.size());
+                    strip = j;
+                }
+            }
+
+            for (size_t c = 0; (c < curRects.size()) && alone && (strip < prevRects.size()); c++) {
+                alone = (c == r) || (curFound[c] < prevRects.size()) || curNextPicture[c] || !sameStrip(curRects[c], prevRects[strip]);
+            }
+
+            if (!alone || (strip == prevRects.size())) {
+                continue;
+            }
+
+            const DrawCall &curCall = *curRects[r].call;
+            const DrawCall &prevCall = *prevRects[strip].call;
+            if (workloadMap.rectMoves.size() <= curCall.callIndex) {
+                workloadMap.rectMoves.resize(curCall.callIndex + 1, hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f));
+            }
+
+            workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
+                float(prevCall.rect.lrx - curCall.rect.lrx), float(prevCall.rect.lry - curCall.rect.lry)) / 4.0f;
+            prevUsed[strip] = true;
+            curNextPicture[r] = true;
+        }
+
         // A tile of a row of tiles that paired with no tile of its look (above) is drawn the row's step from where it
         // is, so it comes in, or changes, sliding with the row; its texels are this frame's.
         for (size_t r = 0; r < curRects.size(); r++) {
@@ -3109,9 +3211,9 @@ namespace RT64 {
             tileInterpolationUsed = true;
         }
 
-        // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, each rect it meets
-        // so that has a move (paired, or given one here) having moved that edge by the same amount, and itself the same
-        // amount along it, is a part of the same picture that the game redrew in its place, a hash of its own, and
+        // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, the rects it meets so
+        // that have a move (paired, or given one here) having moved each edge they share with it by the same amount,
+        // is a part of the same picture that the game redrew in its place, a hash of its own, and
         // moves with the rest: left where the game put it, the frames between drew the rects it meets part of a step
         // from it, and what lies behind showed in the gap. Mario Party's Crazy Cutters shakes its four quadrants a
         // pixel or two each game frame as it reveals the cut, each quadrant ten strips 12 rows high, and the strips the
@@ -3120,7 +3222,8 @@ namespace RT64 {
         // game scales: Mario Party 3's message boxes open as strips that grow each game frame, a strip a row high
         // joining the bottom on the frame the box grows tall enough for it, and left where the game put it, that strip
         // drew a line under the box the frame between drew halfway. A rect it meets that paired and stayed counts as
-        // one that moved by nothing; amounts that differ, or none that moved, leave it where the game put it. A rect
+        // one that moved by nothing; two that moved an edge of it by amounts that differ, or none that moved, leave it
+        // where the game put it. A rect
         // given a move passes it on to an unpaired one it meets. Its edge on the scissor's stays there. Only a rect
         // whose texels go on from its own across the edge they share is met so, one of the same picture: the bottom
         // strips of Crazy Cutters' two lower quadrants, at the same rows when the quadrants shook alike, met side by
@@ -3134,6 +3237,11 @@ namespace RT64 {
 
             thread_local std::vector<bool> curFollows;
             curFollows.assign(curRects.size(), false);
+
+            // By a rect that follows, the edges (bits ulx, uly, lrx, lry) that no rect sharing them moved: they moved as
+            // the edge across from them did, a guess that gives way to an edge moved by a rect that shares it.
+            thread_local std::vector<uint8_t> curGuessed;
+            curGuessed.assign(curRects.size(), 0);
             auto hasMove = [&](size_t q) {
                 return (curFound[q] < prevRects.size()) || curFollows[q] || curNextPicture[q] || (curInRow[q] && (curRowMove[q] != 0));
             };
@@ -3160,8 +3268,24 @@ namespace RT64 {
                 return fabsf(a - b) <= 0.25f;
             };
 
+            // The texcoord a rect's texels reach at a point along it, in quarter pixels, from the span they cover across
+            // its width or height; a rect with none of either reaches its first.
+            auto tcAt = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t at) {
+                return (lr > ul) ? (tc0 + (tc1 - tc0) * float(at - ul) / float(lr - ul)) : tc0;
+            };
+
+            // Overlapping r by no more than two of its texels, so the filter has the texel past the join.
+            auto overlapsByTexels = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t overlap) {
+                return (overlap > 0) && (lr > ul) && (((tc1 - tc0) * float(overlap) / float(lr - ul)) <= 2.25f);
+            };
+
             // How q meets r, its texels going on from r's: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to
-            // its left.
+            // its left. Strips the game draws a picture in often overlap by a texel so the filter has the texel past
+            // each join, and q meets r so too when it overlaps r by up to two texels and the texcoord it has at r's
+            // edge is r's own there: Mario Party 3's Ridiculous Relay draws its scenery as columns 45 or 46 pixels
+            // wide at a zoom of 1.125, each over the one before it by 1.25 pixels, and the column the scissor cuts at
+            // the screen's right edge, its texture a texel wider or narrower every game frame as its width rounds, paired
+            // with nothing and was drawn where the next game frame had it (n64hub/mario-party-3-recomp#467).
             auto meets = [&](const RectCall &rr, const RectCall &qr) {
                 const DrawCall &r = *rr.call;
                 const DrawCall &q = *qr.call;
@@ -3169,25 +3293,55 @@ namespace RT64 {
                     return 0;
                 }
 
+                const FixedRect &rg = r.gameRect;
+                const FixedRect &qg = q.gameRect;
                 const TcSpan rt = tcSpan(rr);
                 const TcSpan qt = tcSpan(qr);
-                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
-                    if ((abs(q.gameRect.uly - r.gameRect.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
+                if ((rg.ulx == qg.ulx) && (rg.lrx == qg.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
+                    if ((abs(qg.uly - rg.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
                         return 1;
                     }
 
-                    if ((abs(q.gameRect.lry - r.gameRect.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
+                    if ((abs(qg.lry - rg.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
                         return 2;
+                    }
+
+                    if (q.rectDtdy > 0) {
+                        if ((qg.uly < rg.lry) && (qg.lry > rg.lry) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry - qg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry), rt.t1))
+                        {
+                            return 1;
+                        }
+
+                        if ((qg.lry > rg.uly) && (qg.uly < rg.uly) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, qg.lry - rg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.uly), rt.t0))
+                        {
+                            return 2;
+                        }
                     }
                 }
 
-                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
-                    if ((abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
+                if ((rg.uly == qg.uly) && (rg.lry == qg.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
+                    if ((abs(qg.ulx - rg.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
                         return 3;
                     }
 
-                    if ((abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
+                    if ((abs(qg.lrx - rg.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
                         return 4;
+                    }
+
+                    if (q.rectDsdx > 0) {
+                        if ((qg.ulx < rg.lrx) && (qg.lrx > rg.lrx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx - qg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx), rt.s1))
+                        {
+                            return 3;
+                        }
+
+                        if ((qg.lrx > rg.ulx) && (qg.ulx < rg.ulx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, qg.lrx - rg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.ulx), rt.s0))
+                        {
+                            return 4;
+                        }
                     }
                 }
 
@@ -3203,31 +3357,61 @@ namespace RT64 {
                         continue;
                     }
 
+                    // Each edge (ulx, uly, lrx, lry) takes its move from the rects that share it, and the rects it
+                    // meets on two sides need not have moved alike: the edge a rect meets it along moves as that rect's
+                    // does there, and its edges across that one are the rect's own (meets() wants the same columns or
+                    // rows) and move as that rect's do. A far edge no rect shares moves with the shared edge across
+                    // from it, so a rect met on one side moves whole, and that edge, a guess, counts as one where it
+                    // meets the next rect only if no rect moved it for certain. Mario Party 3's Ridiculous Relay rounds
+                    // each of its scenery columns' edges to a quarter pixel on its own, so the column before a newly
+                    // cut one moved its right edge 1.25 pixels and the column after it its left edge 1, and the one
+                    // between, held to a move all agreed on, followed neither and jumped ahead in the frames between.
                     bool agree = true;
                     size_t votes = 0;
-                    float vote[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    for (size_t q = 0; (q < curRects.size()) && agree; q++) {
+                    bool had[2][4] = {};
+                    bool alike[2][4] = { { true, true, true, true }, { true, true, true, true } };
+                    float edgeMove[2][4] = {};
+                    auto cast = [&](uint32_t across, uint32_t e, float move, size_t q, uint32_t qe) {
+                        across = ((curGuessed[q] >> qe) & 1) ? 1 : across;
+                        alike[across][e] = alike[across][e] && (!had[across][e] || (edgeMove[across][e] == move));
+                        had[across][e] = true;
+                        edgeMove[across][e] = move;
+                    };
+
+                    for (size_t q = 0; q < curRects.size(); q++) {
                         const int side = (q == r) ? 0 : meets(curRects[r], curRects[q]);
                         if ((side == 0) || !hasMove(q)) {
                             continue;
                         }
 
                         const hlslpp::float4 m = moveOfCall(*curRects[q].call);
-                        // Its edges across the one they share are the rect's own (meets() wants the same columns or
-                        // rows) and move as that rect's do; the shared edge's move moves its far edge too.
-                        float edges[4];
                         if (side <= 2) {
+                            const uint32_t shared = (side == 1) ? 3 : 1;
                             const float y = (side == 1) ? float(m.y) : float(m.w);
-                            edges[0] = float(m.x); edges[1] = y; edges[2] = float(m.z); edges[3] = y;
+                            cast(0, 0, float(m.x), q, 0);
+                            cast(0, 2, float(m.z), q, 2);
+                            cast(0, shared, y, q, 4 - shared);
+                            cast(1, 4 - shared, y, q, 4 - shared);
                         }
                         else {
+                            const uint32_t shared = (side == 3) ? 2 : 0;
                             const float x = (side == 3) ? float(m.x) : float(m.z);
-                            edges[0] = x; edges[1] = float(m.y); edges[2] = x; edges[3] = float(m.w);
+                            cast(0, 1, float(m.y), q, 1);
+                            cast(0, 3, float(m.w), q, 3);
+                            cast(0, shared, x, q, 2 - shared);
+                            cast(1, 2 - shared, x, q, 2 - shared);
                         }
 
-                        agree = (votes == 0) || ((edges[0] == vote[0]) && (edges[1] == vote[1]) && (edges[2] == vote[2]) && (edges[3] == vote[3]));
-                        std::copy(edges, edges + 4, vote);
                         votes++;
+                    }
+
+                    float vote[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    uint8_t guessed = 0;
+                    for (uint32_t e = 0; e < 4; e++) {
+                        const uint32_t from = had[0][e] ? 0 : 1;
+                        guessed |= uint8_t(from << e);
+                        agree = agree && alike[from][e];
+                        vote[e] = edgeMove[from][e];
                     }
 
                     if (!agree || (votes == 0) || ((vote[0] == 0.0f) && (vote[1] == 0.0f) && (vote[2] == 0.0f) && (vote[3] == 0.0f))) {
@@ -3244,6 +3428,7 @@ namespace RT64 {
                         (rect.ulx <= (scissor.ulx + 4)) ? 0.0f : vote[0], (rect.uly <= (scissor.uly + 4)) ? 0.0f : vote[1],
                         (rect.lrx >= (scissor.lrx - 4)) ? 0.0f : vote[2], (rect.lry >= (scissor.lry - 4)) ? 0.0f : vote[3]);
                     curFollows[r] = true;
+                    curGuessed[r] = guessed;
                     followed = true;
                 }
             }
