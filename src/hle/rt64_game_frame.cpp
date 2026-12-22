@@ -1753,6 +1753,63 @@ namespace RT64 {
             }
         }
 
+        // A look-alike of a rect's exact size that moved farther than its shorter side is not the rect moved where either
+        // of the two has a look-alike in the other frame, the same texels at a corner each way, a quarter as far or less
+        // away and a quarter pixel wider, narrower, taller or shorter: that is the rect, its edges rounded otherwise
+        // where it moved. A row of strips whose width is not a whole number of quarter pixels has strips of two sizes
+        // in turn, and as the row scrolls each takes the other size. Mario Party 3's Vine With Me fills a wide window
+        // with canopy rows of strips 174.375 pixels wide, 697 and 698 quarter pixels in turn: in the game frames where
+        // they turned over, the strips of one size were the size of the ones beside them the frame before, the step of a
+        // strip's width was the move they shared, and the frames between drew the row most of a strip from the rest of
+        // the canopy, five rows of each player's half in some 30 game frames of a race. A strip come in at a row's end
+        // took the one beside it the same way, by the nearest look-alike. Refused, each strip pairs with itself below, by
+        // its edges. How far each rect's nearest such look-alike is, is found once, when first asked for.
+        thread_local std::vector<int32_t> curRounded;
+        thread_local std::vector<int32_t> prevRounded;
+        curRounded.assign(curRects.size(), -1);
+        prevRounded.assign(prevRects.size(), -1);
+        auto farthestMove = [](const DrawCall &a, const DrawCall &b) {
+            return std::max(abs(a.gameRect.ulx - b.gameRect.ulx), abs(a.gameRect.uly - b.gameRect.uly));
+        };
+
+        auto roundedAlike = [&](size_t c, size_t j) {
+            const DrawCall &a = *curRects[c].call;
+            const DrawCall &b = *prevRects[j].call;
+            const int32_t wider = abs((a.gameRect.lrx - a.gameRect.ulx) - (b.gameRect.lrx - b.gameRect.ulx));
+            const int32_t taller = abs((a.gameRect.lry - a.gameRect.uly) - (b.gameRect.lry - b.gameRect.uly));
+            return (wider <= 1) && (taller <= 1) && ((wider + taller) > 0) && sameLook(a, b) && sameCorners(curRects[c], prevRects[j], true);
+        };
+
+        auto roundedNearer = [&](size_t c, size_t j) {
+            const DrawCall &a = *curRects[c].call;
+            const int32_t move = farthestMove(a, *prevRects[j].call);
+            if (untextured || (move <= std::min(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly))) {
+                return false;
+            }
+
+            if (curRounded[c] < 0) {
+                curRounded[c] = INT32_MAX;
+                for (size_t k = 0; k < prevRects.size(); k++) {
+                    const int32_t distance = farthestMove(a, *prevRects[k].call);
+                    if ((distance < curRounded[c]) && roundedAlike(c, k)) {
+                        curRounded[c] = distance;
+                    }
+                }
+            }
+
+            if (prevRounded[j] < 0) {
+                prevRounded[j] = INT32_MAX;
+                for (size_t k = 0; k < curRects.size(); k++) {
+                    const int32_t distance = farthestMove(*curRects[k].call, *prevRects[j].call);
+                    if ((distance < prevRounded[j]) && roundedAlike(k, j)) {
+                        prevRounded[j] = distance;
+                    }
+                }
+            }
+
+            return std::min(curRounded[c], prevRounded[j]) <= (move / 4);
+        };
+
         // Look-alikes that moved together pair by the move they share: where three or more textured rects still
         // unpaired drew the same textures at the same size and scale, the move (in quarter pixels, less than their
         // longer side each way) that takes the most of them onto a rect of the frame before with their look, within an
@@ -1790,6 +1847,7 @@ namespace RT64 {
         // 8 to 10 of them as they came in at the screen's edge, took 5 of 8 and 6 of 9 with their far move, and held
         // still in the frames between: of the 189 groups the room's two turns tried, the mean let 11 more take a far
         // move, each within 25 pixels of the group's, and turned away 4, each 40 pixels or more from it.
+        // A move takes no rect onto a look-alike that is another rounded to its size (roundedNearer).
         if (!untextured) {
             thread_local std::vector<size_t> groupCur;
             thread_local std::vector<size_t> groupPrev;
@@ -1870,7 +1928,7 @@ namespace RT64 {
                         for (size_t j : groupPrev) {
                             const DrawCall &a = *curRects[c].call;
                             const DrawCall &b = *prevRects[j].call;
-                            if (movedLess(a, b) || (farther && fartherMove(a, b))) {
+                            if ((movedLess(a, b) || (farther && fartherMove(a, b))) && !roundedNearer(c, j)) {
                                 groupMoves.emplace_back(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.uly - b.gameRect.uly);
                             }
                         }
@@ -1893,7 +1951,10 @@ namespace RT64 {
 
                             int32_t least = INT32_MAX;
                             for (size_t j : groupPrev) {
-                                least = std::min(least, offBy(c, j, move.first, move.second));
+                                const int32_t moveOff = offBy(c, j, move.first, move.second);
+                                if ((moveOff < least) && (moveOff <= takenBy) && !roundedNearer(c, j)) {
+                                    least = moveOff;
+                                }
                             }
 
                             if (least <= takenBy) {
@@ -1991,7 +2052,7 @@ namespace RT64 {
                         }
 
                         for (size_t j : groupPrev) {
-                            const int32_t off = (prevUsed[j] || !mayPair(c, j)) ? INT32_MAX : offBy(c, j, bestX, bestY);
+                            const int32_t off = (prevUsed[j] || !mayPair(c, j) || roundedNearer(c, j)) ? INT32_MAX : offBy(c, j, bestX, bestY);
                             if (off < least) {
                                 least = off;
                                 leastC = c;
@@ -2045,7 +2106,7 @@ namespace RT64 {
                             const int32_t dy = a.gameRect.uly - b.gameRect.uly;
                             const int32_t off = abs(dx - nearX) + abs(dy - nearY);
                             if ((nearest < INT32_MAX) && !prevUsed[j] && (!ownHolds(c) || (curOwn[c] == j)) && (off < least) && (fartherMove(a, b) || movedLess(a, b)) && movesAlike(a, dx, dy, nearX, nearY) &&
-                                sameCorners(curRects[c], prevRects[j], false))
+                                sameCorners(curRects[c], prevRects[j], false) && !roundedNearer(c, j))
                             {
                                 least = off;
                                 leastJ = j;
@@ -2095,7 +2156,7 @@ namespace RT64 {
             // The nearest look-alike, but not one that is another rect's own (drawn in its place in the order): that
             // rect moved farther than it, and a cut pass below pairs it. Mario Party 2's tree room turning drew an apple
             // new at the window's top beside one cut there, took the cut one's own for the new one, and shook the cut
-            // one on its leaves.
+            // one on its leaves. Nor one that is another rect rounded to this one's size (roundedNearer).
             int32_t nearest = INT32_MAX;
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
@@ -2104,7 +2165,7 @@ namespace RT64 {
                 }
 
                 const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly);
-                if (distance < nearest) {
+                if ((distance < nearest) && !roundedNearer(r, j)) {
                     nearest = distance;
                     curFound[r] = j;
                 }
