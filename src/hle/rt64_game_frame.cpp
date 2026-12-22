@@ -948,8 +948,9 @@ namespace RT64 {
         // inside them grew, the outline a step ahead of the letters in the frame between. With fromTileStart, a tile's
         // window may start elsewhere in each frame, as long as it is as wide and tall and every tile's moved alike: the
         // RDP samples a texcoord less the tile's start, so texcoords compared from that start (tileStart) sample the
-        // same texels where they meet.
-        auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData, bool fromTileStart = false) {
+        // same texels where they meet. With anyTexels, the texels themselves are left out: the same tiles set up the same
+        // way, whatever they hold (the next picture of an animated sprite, below).
+        auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData, bool fromTileStart = false, bool anyTexels = false) {
             if (a.tileCount != b.tileCount) {
                 return false;
             }
@@ -978,7 +979,7 @@ namespace RT64 {
                 const int aMaskt = sampledMask(ta.maskt, ta.cmt, ta.ult, ta.lrt);
                 const int bMasks = sampledMask(tb.masks, tb.cms, tb.uls, tb.lrs);
                 const int bMaskt = sampledMask(tb.maskt, tb.cmt, tb.ult, tb.lrt);
-                if (!sameTexels ||
+                if ((!sameTexels && !anyTexels) ||
                     (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (a.otherMode.textLUT() != b.otherMode.textLUT()) ||
                     ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
                     (aMasks != bMasks) || (aMaskt != bMaskt) ||
@@ -2799,6 +2800,67 @@ namespace RT64 {
             }
         }
 
+        // A textured rect left unpaired whose texels changed, of the same size and scale as a rect of the frame before
+        // that nothing paired with, its tiles set up the same way (sameTilesIn's anyTexels), less than four times its
+        // longer side away each way and less than half the scissor, where no other rect of either frame has tiles set
+        // up so, is the next picture of an animated sprite: it is drawn between where it was and here, with this
+        // frame's texels, and nothing of it slides. A sprite the game animates by loading another picture into its
+        // texture has no texels in common with the one before, so it was drawn where the game put it while what moved
+        // with it was drawn between: Mario Party 2's player icons on its hanging signs change pose every few game
+        // frames as the signs swing in, and on each change an icon jumped ahead of its sign for a game frame, onto the
+        // icon beside it. Of one set-up alone, as onlyOneFar is of one look: a glyph loaded on its own, a digit of a
+        // counter that changed, is one of many set up alike.
+        thread_local std::vector<bool> curNextPicture;
+        curNextPicture.assign(curRects.size(), false);
+        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
+            if ((curFound[r] < prevRects.size()) || curInRow[r]) {
+                continue;
+            }
+
+            const DrawCall &curCall = *curRects[r].call;
+            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly) * 4;
+            auto setUpAlike = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
+                return sameSize(a, b) && (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy) && sameTilesIn(a, aData, b, bData, false, true);
+            };
+
+            size_t next = prevRects.size();
+            bool alone = true;
+            for (size_t j = 0; (j < prevRects.size()) && alone; j++) {
+                if (setUpAlike(curCall, curData, *prevRects[j].call, prevData)) {
+                    alone = (next == prevRects.size());
+                    next = j;
+                }
+            }
+
+            if (!alone || (next == prevRects.size()) || prevUsed[next]) {
+                continue;
+            }
+
+            const DrawCall &prevCall = *prevRects[next].call;
+            if (sameTiles(curCall, prevCall) || (abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) >= side) ||
+                (abs(prevCall.gameRect.uly - curCall.gameRect.uly) >= side) || !withinHalfScissor(curCall, prevCall))
+            {
+                continue;
+            }
+
+            for (size_t c = 0; (c < curRects.size()) && alone; c++) {
+                alone = (c == r) || !setUpAlike(*curRects[c].call, curData, prevCall, prevData);
+            }
+
+            if (!alone) {
+                continue;
+            }
+
+            if (workloadMap.rectMoves.size() <= curCall.callIndex) {
+                workloadMap.rectMoves.resize(curCall.callIndex + 1, hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f));
+            }
+
+            workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
+                float(prevCall.rect.lrx - curCall.rect.lrx), float(prevCall.rect.lry - curCall.rect.lry)) / 4.0f;
+            prevUsed[next] = true;
+            curNextPicture[r] = true;
+        }
+
         // A tile of a row of tiles that paired with no tile of its look (above) is drawn the row's step from where it
         // is, so it comes in, or changes, sliding with the row; its texels are this frame's.
         for (size_t r = 0; r < curRects.size(); r++) {
@@ -3073,7 +3135,7 @@ namespace RT64 {
             thread_local std::vector<bool> curFollows;
             curFollows.assign(curRects.size(), false);
             auto hasMove = [&](size_t q) {
-                return (curFound[q] < prevRects.size()) || curFollows[q] || (curInRow[q] && (curRowMove[q] != 0));
+                return (curFound[q] < prevRects.size()) || curFollows[q] || curNextPicture[q] || (curInRow[q] && (curRowMove[q] != 0));
             };
 
             // The texcoords a rect's corners span: the least s and t, then the most.
@@ -3231,7 +3293,7 @@ namespace RT64 {
         while (passedOn) {
             passedOn = false;
             for (size_t r = 0; r < curRects.size(); r++) {
-                if ((curFound[r] < prevRects.size()) || curSlides[r].slid) {
+                if ((curFound[r] < prevRects.size()) || curSlides[r].slid || curNextPicture[r]) {
                     continue;
                 }
 
