@@ -185,6 +185,12 @@ namespace RT64 {
             switch (chosenGraphicsAPI) {
             case UserConfiguration::GraphicsAPI::D3D12:
 #       ifdef _WIN64
+                // Holds d3d11.dll for the rest of the run, never freed. A capture tool's hook in the process (OBS Studio's
+                // Game Capture) copies a D3D12 swap chain's pictures through a D3D11On12 device, made from a d3d11.dll it
+                // takes without a reference of its own when something else had it loaded (a Windows file dialog's
+                // Direct2D): once that unloaded it, the hook's next copy called into the freed DLL, and the game crashed
+                // in its present. Loaded here first, it stays.
+                LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
                 renderInterface = CreateD3D12Interface();
                 break;
 #       else
