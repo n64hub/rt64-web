@@ -3160,8 +3160,24 @@ namespace RT64 {
                 return fabsf(a - b) <= 0.25f;
             };
 
+            // The texcoord a rect's texels reach at a point along it, in quarter pixels, from the span they cover across
+            // its width or height; a rect with none of either reaches its first.
+            auto tcAt = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t at) {
+                return (lr > ul) ? (tc0 + (tc1 - tc0) * float(at - ul) / float(lr - ul)) : tc0;
+            };
+
+            // Overlapping r by no more than two of its texels, so the filter has the texel past the join.
+            auto overlapsByTexels = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t overlap) {
+                return (overlap > 0) && (lr > ul) && (((tc1 - tc0) * float(overlap) / float(lr - ul)) <= 2.25f);
+            };
+
             // How q meets r, its texels going on from r's: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to
-            // its left.
+            // its left. Strips the game draws a picture in often overlap by a texel so the filter has the texel past
+            // each join, and q meets r so too when it overlaps r by up to two texels and the texcoord it has at r's
+            // edge is r's own there: Mario Party 3's Ridiculous Relay draws its scenery as columns 45 or 46 pixels
+            // wide at a zoom of 1.125, each over the one before it by 1.25 pixels, and the column the scissor cuts at
+            // the screen's right edge, its texture a texel wider or narrower every game frame as its width rounds, paired
+            // with nothing and was drawn where the next game frame had it (n64hub/mario-party-3-recomp#467).
             auto meets = [&](const RectCall &rr, const RectCall &qr) {
                 const DrawCall &r = *rr.call;
                 const DrawCall &q = *qr.call;
@@ -3169,25 +3185,55 @@ namespace RT64 {
                     return 0;
                 }
 
+                const FixedRect &rg = r.gameRect;
+                const FixedRect &qg = q.gameRect;
                 const TcSpan rt = tcSpan(rr);
                 const TcSpan qt = tcSpan(qr);
-                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
-                    if ((abs(q.gameRect.uly - r.gameRect.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
+                if ((rg.ulx == qg.ulx) && (rg.lrx == qg.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
+                    if ((abs(qg.uly - rg.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
                         return 1;
                     }
 
-                    if ((abs(q.gameRect.lry - r.gameRect.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
+                    if ((abs(qg.lry - rg.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
                         return 2;
+                    }
+
+                    if (q.rectDtdy > 0) {
+                        if ((qg.uly < rg.lry) && (qg.lry > rg.lry) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry - qg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry), rt.t1))
+                        {
+                            return 1;
+                        }
+
+                        if ((qg.lry > rg.uly) && (qg.uly < rg.uly) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, qg.lry - rg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.uly), rt.t0))
+                        {
+                            return 2;
+                        }
                     }
                 }
 
-                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
-                    if ((abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
+                if ((rg.uly == qg.uly) && (rg.lry == qg.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
+                    if ((abs(qg.ulx - rg.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
                         return 3;
                     }
 
-                    if ((abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
+                    if ((abs(qg.lrx - rg.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
                         return 4;
+                    }
+
+                    if (q.rectDsdx > 0) {
+                        if ((qg.ulx < rg.lrx) && (qg.lrx > rg.lrx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx - qg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx), rt.s1))
+                        {
+                            return 3;
+                        }
+
+                        if ((qg.lrx > rg.ulx) && (qg.ulx < rg.ulx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, qg.lrx - rg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.ulx), rt.s0))
+                        {
+                            return 4;
+                        }
                     }
                 }
 
