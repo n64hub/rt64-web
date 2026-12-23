@@ -2430,40 +2430,107 @@ namespace RT64 {
         thread_local std::vector<FixedRect> curPrevRect;
         curJoined.assign(curRects.size(), false);
         curPrevRect.resize(curRects.size());
-        for (size_t n = 0; (n < (curRects.size() * 2)) && !untextured; n++) {
-            // Then, of those left, one cut at the screen's edge in either frame, its corners there apart (cutToo). Mario
-            // Party 2 zooms the picture behind Totem Pole Pound's winner, strips of 9 and 10 rows, and in the game frame
-            // the one at the top was first cut there (3 to 13, then 0 to 7) it went unpaired: the frames between drew it
-            // at its new place while the strips under it moved up from 12 to 6, a black line between them.
-            const bool cutToo = (n >= curRects.size());
-            const size_t r = cutToo ? (n - curRects.size()) : n;
-            if ((curFound[r] < prevRects.size()) || curInRow[r]) {
-                continue;
-            }
-
-            const DrawCall &curCall = *curRects[r].call;
-            int32_t nearest = INT32_MAX;
-            for (size_t j = 0; j < prevRects.size(); j++) {
-                const DrawCall &prevCall = *prevRects[j].call;
-                const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
-                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
-                    !sameTilesIn(curCall, curData, prevCall, prevData, true) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
-                {
+        auto pairAtScale = [&](bool fromTileStart, bool cutToo) {
+            for (size_t r = 0; r < curRects.size(); r++) {
+                if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                     continue;
                 }
 
-                const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly) +
-                    abs(prevCall.gameRect.lrx - curCall.gameRect.lrx) + abs(prevCall.gameRect.lry - curCall.gameRect.lry);
-                if (distance < nearest) {
-                    nearest = distance;
-                    curFound[r] = j;
+                const DrawCall &curCall = *curRects[r].call;
+                int32_t nearest = INT32_MAX;
+                for (size_t j = 0; j < prevRects.size(); j++) {
+                    const DrawCall &prevCall = *prevRects[j].call;
+                    const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
+                    if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
+                        !sameTilesIn(curCall, curData, prevCall, prevData, fromTileStart) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
+                    {
+                        continue;
+                    }
+
+                    const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly) +
+                        abs(prevCall.gameRect.lrx - curCall.gameRect.lrx) + abs(prevCall.gameRect.lry - curCall.gameRect.lry);
+                    if (distance < nearest) {
+                        nearest = distance;
+                        curFound[r] = j;
+                    }
+                }
+
+                if (curFound[r] < prevRects.size()) {
+                    prevUsed[curFound[r]] = true;
+                    curScaled[r] = true;
                 }
             }
+        };
 
-            if (curFound[r] < prevRects.size()) {
-                prevUsed[curFound[r]] = true;
-                curScaled[r] = true;
+        // How b meets a: 1 above it, 2 below it, 3 left of it, 4 right of it, along the whole of an edge, within a pixel
+        // of it, or 0, not at all.
+        auto meetsAt = [](const FixedRect &a, const FixedRect &b) {
+            if ((abs(a.ulx - b.ulx) <= 1) && (abs(a.lrx - b.lrx) <= 1)) {
+                return (abs(b.lry - a.uly) <= 4) ? 1 : ((abs(b.uly - a.lry) <= 4) ? 2 : 0);
             }
+
+            if ((abs(a.uly - b.uly) <= 1) && (abs(a.lry - b.lry) <= 1)) {
+                return (abs(b.lrx - a.ulx) <= 4) ? 3 : ((abs(b.ulx - a.lrx) <= 4) ? 4 : 0);
+            }
+
+            return 0;
+        };
+
+        // A strip of a picture the game scales that it also drew something new into: drawn just before or just after a
+        // strip that paired at another scale and meeting it, as the rect drawn there the frame before met that strip's
+        // pair, on the same side of it, its tiles set up the same but for their texels. It is that strip, drawn between
+        // where it was and here with this frame's texels, and so is one that meets it in turn. Mario Party's speech
+        // boxes open and close as strips of rows, each layer 5 or 6 of them, and their text is drawn into the strips as
+        // they do: a strip whose text had just changed went unpaired and was drawn at the box's new size while the rest
+        // was drawn between, its row wider than the box (n64hub/mario-party-trinity-recomp#334).
+        auto pairBeside = [&]() {
+            bool more = true;
+            while (more) {
+                more = false;
+                for (size_t r = 0; r < curRects.size(); r++) {
+                    for (int side = 0; (side < 2) && (curFound[r] == prevRects.size()) && !curInRow[r]; side++) {
+                        const size_t c = (side == 0) ? (r - 1) : (r + 1);
+                        if (((side == 0) && (r == 0)) || (c >= curRects.size()) || !curScaled[c]) {
+                            continue;
+                        }
+
+                        const size_t beside = curFound[c];
+                        const size_t j = (side == 0) ? (beside + 1) : (beside - 1);
+                        if (((side == 1) && (beside == 0)) || (j >= prevRects.size()) || prevUsed[j] || ((curOwn[r] < prevRects.size()) && (j != curOwn[r]))) {
+                            continue;
+                        }
+
+                        const int at = meetsAt(curRects[c].call->rect, curRects[r].call->rect);
+                        if ((at == 0) || (at != meetsAt(prevRects[beside].call->rect, prevRects[j].call->rect)) ||
+                            !sameTilesIn(*curRects[r].call, curData, *prevRects[j].call, prevData, true, true))
+                        {
+                            continue;
+                        }
+
+                        curFound[r] = j;
+                        prevUsed[j] = true;
+                        curScaled[r] = true;
+                        more = true;
+                    }
+                }
+            }
+        };
+
+        // First with each tile's window where it was, and the strips beside those. Then, of the rects left, from the
+        // tile's start: the strips of one picture that hold nothing but its background are all alike from there. A strip
+        // of Mario Party's speech box whose text had just gone took the box's empty top strip, 56 pixels above it, for
+        // itself, and the strips that meet it here (below) were drawn halfway to there with it: a band of the box two
+        // strips high was missing for a frame as it opened (n64hub/mario-party-trinity-recomp#334). Then, of those left,
+        // one cut at the screen's edge in either frame, its corners there apart (cutToo). Mario Party 2 zooms the picture
+        // behind Totem Pole Pound's winner, strips of 9 and 10 rows, and in the game frame the one at the top was first
+        // cut there (3 to 13, then 0 to 7) it went unpaired: the frames between drew it at its new place while the strips
+        // under it moved up from 12 to 6, a black line between them.
+        if (!untextured) {
+            pairAtScale(false, false);
+            pairBeside();
+            pairAtScale(true, false);
+            pairAtScale(true, true);
+            pairBeside();
         }
 
         // Two rects paired at another scale that meet here (an edge of one on an edge of the other, overlapping along
