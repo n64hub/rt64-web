@@ -538,6 +538,97 @@ namespace RT64 {
     }
 #endif
 
+    // Whether the vertices of two frames are the same thing moving, not a buffer the game filled with something else:
+    // none moved further than the largest side of the box they span, and those paired in order are each other. A buffer
+    // refilled with as many other vertices of the same model (a golf course's terrain, its chunks in another order as a
+    // flyover pans) passes the first test, and the frames between would draw each vertex on its way to another's place,
+    // the model torn into loose triangles. So a sample of up to 64 of the vertices that moved is each checked against
+    // every vertex of the frame before, and one that has another of those at less than a quarter of the distance to its
+    // pair is paired with something else; 3 or more such, and one in 20 of the sample, and they aren't the same thing. A
+    // mesh that moves or bends keeps each vertex nearest to its own last place. Only those that moved are sampled: a
+    // model that holds still and draws its parts in another order (a Paper Mario house's walls, sorted by depth, two of
+    // them swapped from one frame to the next) moves only the vertices of the parts that swapped, which a sample of all
+    // of them mostly missed, and the frames between drew each of those walls halfway to the other's place, a wall gone
+    // and a beam across the room. A part that moves on a model that holds still (a door) may now find its new place near
+    // another vertex's last one, and then moves only on the game's own frames: never torn, at worst at the game's rate.
+    static bool verticesMoveAsOne(const DrawData &curDrawData, uint32_t curVertexIndex, const DrawData &prevDrawData, uint32_t prevVertexIndex, uint32_t vertexCount) {
+        const float *curPosFloatsRef = &curDrawData.posFloats[curVertexIndex * 3];
+        const float *prevPosFloatsRef = &prevDrawData.posFloats[prevVertexIndex * 3];
+        float minPos[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        float maxPos[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        float maxMove = 0.0f;
+        uint32_t movedCount = 0;
+        for (uint32_t i = 0; i < vertexCount; i++) {
+            bool moved = false;
+            for (uint32_t j = 0; j < 3; j++) {
+                const float pos = curPosFloatsRef[i * 3 + j];
+                minPos[j] = std::min(minPos[j], pos);
+                maxPos[j] = std::max(maxPos[j], pos);
+                maxMove = std::max(maxMove, fabsf(pos - prevPosFloatsRef[i * 3 + j]));
+                moved = moved || (pos != prevPosFloatsRef[i * 3 + j]);
+            }
+
+            movedCount += moved ? 1 : 0;
+        }
+
+        const float extent = std::max(std::max(maxPos[0] - minPos[0], maxPos[1] - minPos[1]), maxPos[2] - minPos[2]);
+        auto distanceSquared = [](const float *a, const float *b) {
+            const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+            return (x * x) + (y * y) + (z * z);
+        };
+
+        auto pairedInOrder = [&]() {
+            const uint32_t sampleStep = std::max(movedCount / 64, 1U);
+            uint32_t movedIndex = 0;
+            uint32_t sampled = 0;
+            uint32_t mispaired = 0;
+            for (uint32_t i = 0; i < vertexCount; i++) {
+                const float *curPos = &curPosFloatsRef[i * 3];
+                const float *prevPos = &prevPosFloatsRef[i * 3];
+                if ((curPos[0] == prevPos[0]) && (curPos[1] == prevPos[1]) && (curPos[2] == prevPos[2])) {
+                    continue;
+                }
+
+                if ((movedIndex++ % sampleStep) != 0) {
+                    continue;
+                }
+
+                const float limit = distanceSquared(curPos, prevPos) / 16.0f;
+                for (uint32_t j = 0; j < vertexCount; j++) {
+                    if (distanceSquared(curPos, &prevPosFloatsRef[j * 3]) < limit) {
+                        mispaired++;
+                        break;
+                    }
+                }
+
+                sampled++;
+            }
+
+            return (mispaired < 3) || ((mispaired * 20) < sampled);
+        };
+
+        // Nor when their texture coordinates changed other than all by the same amount (a scroll): that is
+        // another picture's quad, not the same one moving. Paper Mario keeps a quad for each size of sprite
+        // raster, its texture coordinates spanning the raster, and draws a sprite's frame on the one of its size;
+        // moved from the last frame's quad, the frames between drew the new frame's picture on a quad sized
+        // between the two, the sprite stretched and squashed on every other frame drawn as it walked.
+        auto texcoordsReshaped = [&]() {
+            const float *curTcRef = &curDrawData.tcFloats[curVertexIndex * 2];
+            const float *prevTcRef = &prevDrawData.tcFloats[prevVertexIndex * 2];
+            const float du = curTcRef[0] - prevTcRef[0];
+            const float dv = curTcRef[1] - prevTcRef[1];
+            for (uint32_t i = 1; i < vertexCount; i++) {
+                if ((fabsf((curTcRef[i * 2 + 0] - prevTcRef[i * 2 + 0]) - du) > 1e-3f) || (fabsf((curTcRef[i * 2 + 1] - prevTcRef[i * 2 + 1]) - dv) > 1e-3f)) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
+        return (maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder();
+    }
+
     TransformMatchResult computeTransformMatch(const hlslpp::float4x4 &curTransform, const hlslpp::float4x4 &curViewProj, const hlslpp::float4x4 &prevTransform, const hlslpp::float4x4 &prevViewProj, const RigidBody *prevRigidBody) {
         TransformMatchResult matchResult;
 
@@ -4430,6 +4521,14 @@ namespace RT64 {
         // showed instead of a wall. Turok puts its camera in the world matrices in places, so each moves as the camera
         // turns, and only the meshes tell one block from another. A mesh that held still or had just come and then changes,
         // and what it is drawn with, steps for a frame.
+        //
+        // For that one frame, and not for as long as it changes: a transform left unpaired is one that had just come to
+        // the next frame, which left it unpaired again, and the lines and the compass of Turok 2's map, vertices its CPU
+        // turns, moved only on the game's own frames until the player held still. So a mesh whose vertices moved as one
+        // from its candidate's (verticesMoveAsOne), and that candidate's from one of the frame before it, is the same
+        // mesh moving, and is paired. Neither may be a mesh the other frame draws too: one that moves has new vertices
+        // every frame, while Turok's crates are two models with their corners a few units apart, both in view, and each
+        // passes for the other moving whenever the two are tried.
         if (!matchCandidates.empty()) {
             thread_local std::vector<TransformPlace> curPlaces;
             thread_local std::vector<TransformPlace> prevPlaces;
@@ -4439,11 +4538,34 @@ namespace RT64 {
             collectTransformPlaces(firstPrevWorkload, prevPlaces);
             collectTransformMeshes(firstCurWorkload, curMeshes);
             collectTransformMeshes(firstPrevWorkload, prevMeshes);
+            thread_local std::vector<uint64_t> curMeshesSorted;
+            thread_local std::vector<uint64_t> prevMeshesSorted;
+            curMeshesSorted = curMeshes;
+            prevMeshesSorted = prevMeshes;
+            std::sort(curMeshesSorted.begin(), curMeshesSorted.end());
+            std::sort(prevMeshesSorted.begin(), prevMeshesSorted.end());
+            auto meshMoves = [&](const MatchCandidate &candidate) {
+                const DrawData &curDrawData = firstCurWorkload.drawData;
+                const DrawData &prevDrawData = firstPrevWorkload.drawData;
+                const uint32_t vertexCount = curDrawData.worldTransformVertexCount(candidate.curIndex);
+                return (vertexCount > 0) && (vertexCount == prevDrawData.worldTransformVertexCount(candidate.prevIndex)) &&
+                    !std::binary_search(prevMeshesSorted.begin(), prevMeshesSorted.end(), curMeshes[candidate.curIndex]) &&
+                    !std::binary_search(curMeshesSorted.begin(), curMeshesSorted.end(), prevMeshes[candidate.prevIndex]) &&
+                    verticesMoveAsOne(curDrawData, curDrawData.worldTransformVertexIndices[candidate.curIndex], prevDrawData, prevDrawData.worldTransformVertexIndices[candidate.prevIndex], vertexCount);
+            };
+
             auto tradesPlaces = [&](const MatchCandidate &candidate) {
                 if ((firstPrevWorkloadMap != nullptr) && (candidate.curIndex < curMeshes.size()) && (candidate.prevIndex < prevMeshes.size())) {
                     const GameFrameMap::TransformMap &prevMap = firstPrevWorkloadMap->transforms[candidate.prevIndex];
                     if ((!prevMap.mapped || prevMap.verticesStill) && (curMeshes[candidate.curIndex] != prevMeshes[candidate.prevIndex])) {
-                        return true;
+                        const bool moves = meshMoves(candidate);
+                        if (moves) {
+                            firstCurWorkloadMap.transforms[candidate.curIndex].verticesMoved = true;
+                        }
+
+                        if (!moves || prevMap.mapped || !prevMap.verticesMoved) {
+                            return true;
+                        }
                     }
                 }
 
@@ -5042,23 +5164,9 @@ namespace RT64 {
         // Vertices the game's CPU moves itself under a matrix it keeps (Rayman 2's menu cursor, a butterfly whose eye
         // and body it places anew every frame) moved only on the game's own frames, while what moves by its matrix
         // moved on every frame drawn. A game that says nothing of them (no matrix ID, so no vertex interpolation of its
-        // choosing) has them moved between frames too, from where the frame before drew them, when the two have as
-        // many vertices and none moved further than the largest side of the box they span: the same thing moving, not
-        // a buffer the game filled with something else. Nor when the vertices paired in order aren't each other: a
-        // buffer refilled with as many other vertices of the same model (a golf course's terrain, its chunks in another
-        // order as a flyover pans) passes that test, and the frames between would draw each vertex on its way to
-        // another's place, the model torn into loose triangles. So a sample of up to 64 of the vertices that moved is
-        // each checked against every vertex of the frame before, and one that has another of those at less than a
-        // quarter of the distance to its pair is paired with something else; 3 or more such, and one in 20 of the
-        // sample, leave the vertices to move on the game's own frames. A mesh that moves or bends keeps each vertex
-        // nearest to its own last place. Only those that moved are sampled: a model that holds still and draws its
-        // parts in another order (a Paper Mario house's walls, sorted by depth, two of them swapped from one frame to
-        // the next) moves only the vertices of the parts that swapped, which a sample of all of them mostly missed, and
-        // the frames between drew each of those walls halfway to the other's place, a wall gone and a beam across the
-        // room. A part that moves on a model that holds still (a door) may now find its new place near another
-        // vertex's last one, and then moves only on the game's own frames: never torn, at worst at the game's rate.
-        // In a block of its own after the extended GBI's interpolation and the texture coordinates', whose lines a game
-        // fork may change in its own patches.
+        // choosing) has them moved between frames too, from where the frame before drew them, when they are the same
+        // thing moving (verticesMoveAsOne). In a block of its own after the extended GBI's interpolation and the texture
+        // coordinates', whose lines a game fork may change in its own patches.
         const bool autoVertices = (curGroup.matrixId == G_EX_ID_AUTO) && (curGroup.vertexInterpolation == G_EX_COMPONENT_SKIP);
         if (autoVertices && (curVertexCount > 0) && (curVertexCount == prevVertexCount)) {
             const std::vector<float> &curPosFloats = curWorkload.drawData.posFloats;
@@ -5066,79 +5174,7 @@ namespace RT64 {
             std::vector<float> &curVelFloats = curWorkload.drawData.velFloats;
             const float *curPosFloatsRef = &curPosFloats[curVertexIndex * 3];
             const float *prevPosFloatsRef = &prevPosFloats[prevVertexIndex * 3];
-            float minPos[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-            float maxPos[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-            float maxMove = 0.0f;
-            uint32_t movedCount = 0;
-            for (uint32_t i = 0; i < curVertexCount; i++) {
-                bool moved = false;
-                for (uint32_t j = 0; j < 3; j++) {
-                    const float pos = curPosFloatsRef[i * 3 + j];
-                    minPos[j] = std::min(minPos[j], pos);
-                    maxPos[j] = std::max(maxPos[j], pos);
-                    maxMove = std::max(maxMove, fabsf(pos - prevPosFloatsRef[i * 3 + j]));
-                    moved = moved || (pos != prevPosFloatsRef[i * 3 + j]);
-                }
-
-                movedCount += moved ? 1 : 0;
-            }
-
-            const float extent = std::max(std::max(maxPos[0] - minPos[0], maxPos[1] - minPos[1]), maxPos[2] - minPos[2]);
-            auto distanceSquared = [](const float *a, const float *b) {
-                const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
-                return (x * x) + (y * y) + (z * z);
-            };
-
-            auto pairedInOrder = [&]() {
-                const uint32_t sampleStep = std::max(movedCount / 64, 1U);
-                uint32_t movedIndex = 0;
-                uint32_t sampled = 0;
-                uint32_t mispaired = 0;
-                for (uint32_t i = 0; i < curVertexCount; i++) {
-                    const float *curPos = &curPosFloatsRef[i * 3];
-                    const float *prevPos = &prevPosFloatsRef[i * 3];
-                    if ((curPos[0] == prevPos[0]) && (curPos[1] == prevPos[1]) && (curPos[2] == prevPos[2])) {
-                        continue;
-                    }
-
-                    if ((movedIndex++ % sampleStep) != 0) {
-                        continue;
-                    }
-
-                    const float limit = distanceSquared(curPos, prevPos) / 16.0f;
-                    for (uint32_t j = 0; j < prevVertexCount; j++) {
-                        if (distanceSquared(curPos, &prevPosFloatsRef[j * 3]) < limit) {
-                            mispaired++;
-                            break;
-                        }
-                    }
-
-                    sampled++;
-                }
-
-                return (mispaired < 3) || ((mispaired * 20) < sampled);
-            };
-
-            // Nor when their texture coordinates changed other than all by the same amount (a scroll): that is
-            // another picture's quad, not the same one moving. Paper Mario keeps a quad for each size of sprite
-            // raster, its texture coordinates spanning the raster, and draws a sprite's frame on the one of its size;
-            // moved from the last frame's quad, the frames between drew the new frame's picture on a quad sized
-            // between the two, the sprite stretched and squashed on every other frame drawn as it walked.
-            auto texcoordsReshaped = [&]() {
-                const float *curTcRef = &curWorkload.drawData.tcFloats[curVertexIndex * 2];
-                const float *prevTcRef = &prevWorkload.drawData.tcFloats[prevVertexIndex * 2];
-                const float du = curTcRef[0] - prevTcRef[0];
-                const float dv = curTcRef[1] - prevTcRef[1];
-                for (uint32_t i = 1; i < curVertexCount; i++) {
-                    if ((fabsf((curTcRef[i * 2 + 0] - prevTcRef[i * 2 + 0]) - du) > 1e-3f) || (fabsf((curTcRef[i * 2 + 1] - prevTcRef[i * 2 + 1]) - dv) > 1e-3f)) {
-                        return true;
-                    }
-                }
-
-                return false;
-            };
-
-            if ((maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder()) {
+            if (verticesMoveAsOne(curWorkload.drawData, curVertexIndex, prevWorkload.drawData, prevVertexIndex, curVertexCount)) {
                 float *curVelFloatsRef = &curVelFloats[curVertexIndex * 3];
                 for (uint32_t i = 0; i < (curVertexCount * 3); i++) {
                     curVelFloatsRef[i] = curPosFloatsRef[i] - prevPosFloatsRef[i];

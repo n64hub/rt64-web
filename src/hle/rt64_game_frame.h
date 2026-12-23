@@ -61,6 +61,9 @@ namespace RT64 {
             RigidBody rigidBody;
             // Its vertices as its pair's of the frame before (RT64_SKIP_PLACE_SWAPS).
             bool verticesStill = false;
+            // Its vertices moved as one from a transform's of the frame before that it wasn't paired with for them
+            // alone, for the pairs of the next frame (RT64_SKIP_PLACE_SWAPS).
+            bool verticesMoved = false;
             uint32_t prevTransformIndex = 0;
             bool mapped = false;
             // Unpaired, drawn in the frames between from this matrix as holding still in the world
