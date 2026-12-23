@@ -704,9 +704,6 @@ namespace RT64 {
                 rasterParams.renderIndex = i;
                 rasterParams.screenScale = triangles.screenScale;
                 rasterParams.screenOffset = triangles.screenOffset;
-#           if RT64_VIEWPORT_FAR_CLIP
-                rasterParams.farDepth = triangles.farDepth;
-#           endif
 #           ifdef RT64_RENDER_INDEX_BY_INSTANCE
                 // The shaders take the draw's index as its first instance instead (rt64_raster_params.h).
                 rasterParams.renderIndex = 0;
@@ -1906,17 +1903,6 @@ namespace RT64 {
             auto &triangles = instanceDrawCall.triangles;
             triangles.screenScale = { 1.0f, 1.0f };
             triangles.screenOffset = halfPixelOffset;
-#       if RT64_VIEWPORT_FAR_CLIP
-            // The viewport's far plane, where the RSP clips, and never nearer than RasterPS clips without the option. A
-            // millionth further, so that what a game draws right on the far plane doesn't come and go with the rounding
-            // of its interpolated depth.
-            const float DefaultFarDepth = 1022.0f / 1024.0f;
-            triangles.farDepth = DefaultFarDepth;
-            if (proj.usesViewport()) {
-                const float viewportFarDepth = drawData.rspViewports[proj.transformsIndex].maxDepth() + 1.0f / 1048576.0f;
-                triangles.farDepth = std::clamp(viewportFarDepth, DefaultFarDepth, 1.0f);
-            }
-#       endif
 
             float projInvRatioScale = 1.0f / aspectRatioScale;
             const int16_t *viewportClipRatios = &drawData.viewportClipRatios[proj.transformsIndex * 4];

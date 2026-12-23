@@ -65,10 +65,6 @@ namespace RT64 {
                 // The depth a G_ZS_PRIM draw's viewport range is narrowed to (RT64_EXACT_PRIM_DEPTH), or -1.
                 float primDepth;
 #           endif
-#           if RT64_VIEWPORT_FAR_CLIP
-                // The depth past which the call's triangles are clipped (RT64_VIEWPORT_FAR_CLIP).
-                float farDepth;
-#           endif
 #           if RT64_COPLANAR_OVERLAYS
                 // How much nearer than its own depths a call that lays triangles over an earlier call's corners draws
                 // (RT64_COPLANAR_OVERLAYS), in the depth range's units, or 0. Set and read only for indexed triangles.
