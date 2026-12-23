@@ -629,6 +629,62 @@ namespace RT64 {
         return (maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder();
     }
 
+#if RT64_SKIP_PLACE_SWAPS
+    // Whether a mesh whose vertices changed is still the frame before's, some of it come or gone: at least half of the
+    // points of the one with more of them, and 8 or more, are where the other frame has a vertex too. A map a game draws
+    // in one call adds and drops lines as the player turns, under a matrix that turns them all. Also counts the vertices
+    // at the end of both that neither frame has in the other's (movedTail), after the last one they share: what else the
+    // game draws in that mesh and moves itself (the map's arrow).
+    static bool keepsMostVertices(const DrawData &curDrawData, uint32_t curTransformIndex, const DrawData &prevDrawData, uint32_t prevTransformIndex, uint32_t &movedTail) {
+        thread_local std::vector<TransformPlace> curPoints;
+        thread_local std::vector<TransformPlace> prevPoints;
+        const uint32_t curCount = curDrawData.worldTransformVertexCount(curTransformIndex);
+        const uint32_t prevCount = prevDrawData.worldTransformVertexCount(prevTransformIndex);
+        const uint32_t MinShared = 8;
+        movedTail = 0;
+        if ((curCount < MinShared) || (prevCount < MinShared)) {
+            return false;
+        }
+
+        auto pointAt = [](const DrawData &drawData, uint32_t vertexIndex) {
+            const float *pos = &drawData.posFloats[vertexIndex * 3];
+            return TransformPlace{ pos[0], pos[1], pos[2] };
+        };
+
+        auto collectPoints = [&](const DrawData &drawData, uint32_t vertexIndex, uint32_t vertexCount, std::vector<TransformPlace> &points) {
+            points.clear();
+            for (uint32_t i = 0; i < vertexCount; i++) {
+                points.emplace_back(pointAt(drawData, vertexIndex + i));
+            }
+
+            std::sort(points.begin(), points.end());
+            points.erase(std::unique(points.begin(), points.end()), points.end());
+        };
+
+        const uint32_t curIndex = curDrawData.worldTransformVertexIndices[curTransformIndex];
+        const uint32_t prevIndex = prevDrawData.worldTransformVertexIndices[prevTransformIndex];
+        collectPoints(curDrawData, curIndex, curCount, curPoints);
+        collectPoints(prevDrawData, prevIndex, prevCount, prevPoints);
+        size_t shared = 0;
+        for (const TransformPlace &point : curPoints) {
+            shared += std::binary_search(prevPoints.begin(), prevPoints.end(), point) ? 1 : 0;
+        }
+
+        if ((shared < MinShared) || ((shared * 2) < std::max(curPoints.size(), prevPoints.size()))) {
+            return false;
+        }
+
+        while ((movedTail < std::min(curCount, prevCount)) &&
+            !std::binary_search(prevPoints.begin(), prevPoints.end(), pointAt(curDrawData, curIndex + curCount - 1 - movedTail)) &&
+            !std::binary_search(curPoints.begin(), curPoints.end(), pointAt(prevDrawData, prevIndex + prevCount - 1 - movedTail)))
+        {
+            movedTail++;
+        }
+
+        return true;
+    }
+#endif
+
     TransformMatchResult computeTransformMatch(const hlslpp::float4x4 &curTransform, const hlslpp::float4x4 &curViewProj, const hlslpp::float4x4 &prevTransform, const hlslpp::float4x4 &prevViewProj, const RigidBody *prevRigidBody) {
         TransformMatchResult matchResult;
 
@@ -4450,6 +4506,128 @@ namespace RT64 {
             curBegin = curEnd;
         }
 
+#if RT64_SKIP_PLACE_SWAPS
+        // Then the calls that are the only one of their kind in both frames, alike in all but how many triangles they
+        // have: a game that draws a whole map in one call adds and drops its lines as the player turns, so the call's
+        // hash changed on a third of Turok's game frames, and nothing in it was paired, on that frame or the next. Each
+        // matrix of the call is tried with the one at its place in the other's, and kept if its vertices are the same,
+        // as many that moved as one (the map's compass, turned by the CPU) or most of them the same points (the map's
+        // lines, turned by their matrix). The last are the same mesh with parts of it come or gone, which the check
+        // for another mesh below lets through (keptMeshes). A kind drawn twice in either frame is left alone, as which of
+        // the calls is which isn't known, and so is a call that draws a mesh twice: Turok 2 draws a block of its level
+        // in one, 80 matrices of a few pieces over and over, and one piece less moves every later one a place on.
+        thread_local std::vector<IndexPair> keptMeshes;
+        keptMeshes.clear();
+        {
+            struct LoneCall {
+                uint64_t kind;
+                uint32_t minWorldMatrix;
+                uint32_t maxWorldMatrix;
+            };
+
+            thread_local std::vector<LoneCall> curLoneCalls;
+            thread_local std::vector<LoneCall> prevLoneCalls;
+            auto collectLoneCalls = [&](const GameScene &scene, const std::vector<std::pair<uint64_t, GameCallMap>> &callHashMap, uint32_t firstWorkloadIndex, std::vector<LoneCall> &loneCalls) {
+                loneCalls.clear();
+                for (const std::pair<uint64_t, GameCallMap> &hashedCall : callHashMap) {
+                    const GameIndices::Projection &projIndices = scene.projections[hashedCall.second.sceneProjIndex];
+                    if (!hashedCall.second.doTransformMatching || (projIndices.workloadIndex != firstWorkloadIndex)) {
+                        continue;
+                    }
+
+                    const Workload &workload = workloadQueue.workloads[projIndices.workloadIndex];
+                    const Projection &proj = workload.fbPairs[projIndices.fbPairIndex].projections[projIndices.projectionIndex];
+                    const DrawCall &callDesc = proj.gameCalls[hashedCall.second.callIndex].callDesc;
+                    struct {
+                        interop::ColorCombiner colorCombiner;
+                        interop::OtherMode otherMode;
+                        uint32_t geometryMode;
+                        uint32_t matrixCount;
+                    } kind = { callDesc.colorCombiner, callDesc.otherMode, callDesc.geometryMode, uint32_t(callDesc.maxWorldMatrix - callDesc.minWorldMatrix) };
+                    loneCalls.push_back({ XXH3_64bits(&kind, sizeof(kind)), callDesc.minWorldMatrix, callDesc.maxWorldMatrix });
+                }
+
+                std::sort(loneCalls.begin(), loneCalls.end(), [](const LoneCall &lhs, const LoneCall &rhs) {
+                    return lhs.kind < rhs.kind;
+                });
+
+                size_t loneCount = 0;
+                for (size_t i = 0; i < loneCalls.size();) {
+                    size_t j = i + 1;
+                    while ((j < loneCalls.size()) && (loneCalls[j].kind == loneCalls[i].kind)) {
+                        j++;
+                    }
+
+                    if (j == (i + 1)) {
+                        loneCalls[loneCount++] = loneCalls[i];
+                    }
+
+                    i = j;
+                }
+
+                loneCalls.resize(loneCount);
+            };
+
+            collectLoneCalls(curScene, curCallHashMap, firstCurProjIndices.workloadIndex, curLoneCalls);
+            collectLoneCalls(prevScene, prevCallHashMap, firstPrevProjIndices.workloadIndex, prevLoneCalls);
+            const DrawData &curDrawData = firstCurWorkload.drawData;
+            const DrawData &prevDrawData = firstPrevWorkload.drawData;
+            auto isAuto = [](const DrawData &drawData, uint32_t transformIndex) {
+                return drawData.transformGroups[drawData.worldTransformGroups[transformIndex]].matrixId == G_EX_ID_AUTO;
+            };
+
+            // Whether no two matrices of the call have the same vertices.
+            thread_local std::vector<uint64_t> callMeshes;
+            auto drawsMeshesOnce = [&](const DrawData &drawData, const LoneCall &call) {
+                callMeshes.clear();
+                for (uint32_t t = call.minWorldMatrix; t <= call.maxWorldMatrix; t++) {
+                    const uint32_t vertexCount = drawData.worldTransformVertexCount(t);
+                    if (vertexCount > 0) {
+                        callMeshes.emplace_back(XXH3_64bits(&drawData.posFloats[drawData.worldTransformVertexIndices[t] * 3], vertexCount * 3 * sizeof(float)));
+                    }
+                }
+
+                std::sort(callMeshes.begin(), callMeshes.end());
+                return std::adjacent_find(callMeshes.begin(), callMeshes.end()) == callMeshes.end();
+            };
+
+            auto prevIt = prevLoneCalls.cbegin();
+            for (const LoneCall &cur : curLoneCalls) {
+                while ((prevIt != prevLoneCalls.cend()) && (prevIt->kind < cur.kind)) {
+                    prevIt++;
+                }
+
+                if ((prevIt == prevLoneCalls.cend()) || (prevIt->kind != cur.kind) || !drawsMeshesOnce(curDrawData, cur) || !drawsMeshesOnce(prevDrawData, *prevIt)) {
+                    continue;
+                }
+
+                for (uint32_t w = 0; w <= (cur.maxWorldMatrix - cur.minWorldMatrix); w++) {
+                    const uint32_t curIndex = cur.minWorldMatrix + w;
+                    const uint32_t prevIndex = prevIt->minWorldMatrix + w;
+                    const uint32_t curCount = curDrawData.worldTransformVertexCount(curIndex);
+                    const uint32_t prevCount = prevDrawData.worldTransformVertexCount(prevIndex);
+                    if ((curCount == 0) || (prevCount == 0) || !isAuto(curDrawData, curIndex) || !isAuto(prevDrawData, prevIndex)) {
+                        continue;
+                    }
+
+                    const uint32_t curVertexIndex = curDrawData.worldTransformVertexIndices[curIndex];
+                    const uint32_t prevVertexIndex = prevDrawData.worldTransformVertexIndices[prevIndex];
+                    uint32_t movedTail = 0;
+                    if ((curCount == prevCount) && (memcmp(&curDrawData.posFloats[curVertexIndex * 3], &prevDrawData.posFloats[prevVertexIndex * 3], curCount * 3 * sizeof(float)) == 0)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                    }
+                    else if (keepsMostVertices(curDrawData, curIndex, prevDrawData, prevIndex, movedTail)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                        keptMeshes.emplace_back(curIndex, prevIndex);
+                    }
+                    else if ((curCount == prevCount) && verticesMoveAsOne(curDrawData, curVertexIndex, prevDrawData, prevVertexIndex, curCount)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                    }
+                }
+            }
+        }
+#endif
+
         // Sorted and without repeats, as the sets were.
         for (std::vector<IndexPair> *checkSet : { &transformCheckSet, &tileCheckSet, &lookAtCheckSet }) {
             sortUniqueIndexPairs(*checkSet);
@@ -4529,6 +4707,8 @@ namespace RT64 {
         // mesh moving, and is paired. Neither may be a mesh the other frame draws too: one that moves has new vertices
         // every frame, while Turok's crates are two models with their corners a few units apart, both in view, and each
         // passes for the other moving whenever the two are tried.
+        //
+        // Nor is a mesh another one for a part of it that came or went (keptMeshes, above).
         if (!matchCandidates.empty()) {
             thread_local std::vector<TransformPlace> curPlaces;
             thread_local std::vector<TransformPlace> prevPlaces;
@@ -4557,7 +4737,9 @@ namespace RT64 {
             auto tradesPlaces = [&](const MatchCandidate &candidate) {
                 if ((firstPrevWorkloadMap != nullptr) && (candidate.curIndex < curMeshes.size()) && (candidate.prevIndex < prevMeshes.size())) {
                     const GameFrameMap::TransformMap &prevMap = firstPrevWorkloadMap->transforms[candidate.prevIndex];
-                    if ((!prevMap.mapped || prevMap.verticesStill) && (curMeshes[candidate.curIndex] != prevMeshes[candidate.prevIndex])) {
+                    if ((!prevMap.mapped || prevMap.verticesStill) && (curMeshes[candidate.curIndex] != prevMeshes[candidate.prevIndex]) &&
+                        (std::find(keptMeshes.begin(), keptMeshes.end(), IndexPair(candidate.curIndex, candidate.prevIndex)) == keptMeshes.end()))
+                    {
                         const bool moves = meshMoves(candidate);
                         if (moves) {
                             firstCurWorkloadMap.transforms[candidate.curIndex].verticesMoved = true;
@@ -5168,6 +5350,9 @@ namespace RT64 {
         // thing moving (verticesMoveAsOne). In a block of its own after the extended GBI's interpolation and the texture
         // coordinates', whose lines a game fork may change in its own patches.
         const bool autoVertices = (curGroup.matrixId == G_EX_ID_AUTO) && (curGroup.vertexInterpolation == G_EX_COMPONENT_SKIP);
+#if RT64_SKIP_PLACE_SWAPS
+        bool moveTail = false;
+#endif
         if (autoVertices && (curVertexCount > 0) && (curVertexCount == prevVertexCount)) {
             const std::vector<float> &curPosFloats = curWorkload.drawData.posFloats;
             const std::vector<float> &prevPosFloats = prevWorkload.drawData.posFloats;
@@ -5182,7 +5367,31 @@ namespace RT64 {
 
                 modifiedBuffers.positionVelocity = true;
             }
+#if RT64_SKIP_PLACE_SWAPS
+            else {
+                moveTail = true;
+            }
+#endif
         }
+
+#if RT64_SKIP_PLACE_SWAPS
+        // One whose parts came or went keeps what it shares with the frame before's in place, and what comes after the
+        // last vertex they share is moved if it moved as one: the arrow of Turok's map, which the CPU turns against the
+        // matrix that turns the lines, would else step on the game's own frames as the lines turn on every one drawn.
+        moveTail = moveTail || (autoVertices && (curVertexCount != prevVertexCount));
+        uint32_t movedTail = 0;
+        if (moveTail && !curTransformMap.verticesStill && keepsMostVertices(curWorkload.drawData, curTransformIndex, prevWorkload.drawData, prevTransformIndex, movedTail) && (movedTail > 0)) {
+            const uint32_t curTailIndex = curVertexIndex + curVertexCount - movedTail;
+            const uint32_t prevTailIndex = prevVertexIndex + prevVertexCount - movedTail;
+            if (verticesMoveAsOne(curWorkload.drawData, curTailIndex, prevWorkload.drawData, prevTailIndex, movedTail)) {
+                for (uint32_t i = 0; i < (movedTail * 3); i++) {
+                    curWorkload.drawData.velFloats[curTailIndex * 3 + i] = curWorkload.drawData.posFloats[curTailIndex * 3 + i] - prevWorkload.drawData.posFloats[prevTailIndex * 3 + i];
+                }
+
+                modifiedBuffers.positionVelocity = true;
+            }
+        }
+#endif
     }
     
     void GameFrame::buildCallHashMap(uint32_t sceneProjIndex, const Workload &workload, const Projection &proj, std::vector<std::pair<uint64_t, GameCallMap>> &hashMap) const {
