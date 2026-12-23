@@ -114,9 +114,9 @@ namespace RT64 {
             float aspectRatioScale = 1.0f;
             float extAspectPercentage = 1.0f;
             uint32_t targetRate = 0;
-            bool presentsPlanned = false;
             bool postBlendNoise = false;
             bool postBlendNoiseNegative = false;
+            bool presentsPlanned = false;
         };
 
         External ext;
