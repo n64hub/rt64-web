@@ -11,6 +11,7 @@
 #   include <emscripten.h>
 #endif
 
+#include "rt64_display_refresh.h"
 #include "rt64_workload_queue.h"
 
 #if defined(_WIN32)
@@ -817,6 +818,32 @@ namespace RT64 {
 #   endif
     }
 
+    // The refreshes of the display the window is on, for the slots below. The compositor times one display's for every
+    // window, so with more than one display they can be another's, at another rate or with its blanks at other moments:
+    // there the window's own display is timed instead (DisplayRefresh), and the compositor's are taken only where that
+    // can't be. Without its display's refreshes a slot keeps the game's period but drifts through the refresh as the two
+    // clocks differ, and while the slots are near its edge each present makes it or misses it by chance: at 30 on a 60 Hz
+    // display beside a 120 Hz one, three 45 s plays of Mario Party 3's hub showed 96, 32 and 0 of their 1350 frames for 1
+    // or 3 refreshes, in bunches, and with the window's own display timed 12 (frames that were late), 0 and 0.
+    // The presents planned at Framerate Display (threadPresent()) keep the compositor's alone: planned on that 60 Hz
+    // display's own, 21, 103 and 41 of the hub's 2700 presents in 45 s stayed up longer than a refresh, and off it 0, 5
+    // and 8.
+    bool PresentQueue::refreshTiming(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period) {
+#   if defined(_WIN32)
+        if ((swapChainRate > 0) && (ext.appWindow != nullptr) && (GetSystemMetrics(SM_CMONITORS) > 1)) {
+            if (displayRefresh == nullptr) {
+                displayRefresh = std::make_unique<DisplayRefresh>();
+            }
+
+            if (displayRefresh->timing(ext.appWindow->windowHandle, swapChainRate, vblank, period)) {
+                return true;
+            }
+        }
+#   endif
+
+        return compositorRefresh(swapChainRate, vblank, period);
+    }
+
     // At the game's own rate (Framerate Original) nothing else spaces the presents: each went out as soon as its frame
     // was drawn, and the display showed it from its next refresh, so a frame drawn a few ms sooner or later than the one
     // before could reach a refresh sooner or later too. Excitebike 64, 30 frames a second at 120 Hz and 4K, showed 27-155
@@ -854,7 +881,7 @@ namespace RT64 {
 
         Timestamp vblank;
         std::chrono::nanoseconds refresh(0);
-        const bool onRefreshes = compositorRefresh(swapChainRate, vblank, refresh);
+        const bool onRefreshes = refreshTiming(swapChainRate, vblank, refresh);
         if (onRefreshes) {
             const int64_t r = refresh.count();
             const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(presentSlot - vblank).count() % r) + r) % r;

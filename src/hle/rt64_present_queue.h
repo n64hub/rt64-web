@@ -20,6 +20,7 @@
 #define PRESENT_QUEUE_SIZE 4
 
 namespace RT64 {
+    struct DisplayRefresh;
     struct WorkloadQueue;
 
     struct PresentQueue {
@@ -84,6 +85,10 @@ namespace RT64 {
         // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
         uint32_t originalSlotCount = 0;
         std::chrono::nanoseconds originalSlotSpare = {};
+#   if defined(_WIN32)
+        // refreshTiming()'s, made when there is first more than one display.
+        std::unique_ptr<DisplayRefresh> displayRefresh;
+#   endif
 
         // present-stats (?present-stats): when each present was queued, and where the present thread's time went in the
         // game frames since it last waited for one or dropped one, which it prints at each one it drops (threadLoop()).
@@ -129,6 +134,7 @@ namespace RT64 {
         void setup(const External &ext);
         void threadPresent(const Present &present, bool &swapChainValid);
         void skipInterpolation();
+        bool refreshTiming(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period);
         void waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate);
         void pace(bool presentDropped);
         void resetBusyFrames();
