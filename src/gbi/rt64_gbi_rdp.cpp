@@ -57,7 +57,8 @@ namespace RT64 {
             const uint8_t masks = (*dl)->p1(4, 4);
             const uint8_t shiftt = (*dl)->p1(10, 4);
             const uint8_t shifts = (*dl)->p1(0, 4);
-            state->rdp->setTile(tile, fmt, siz, line, tmem, palette, cmt, cms, maskt, masks, shiftt, shifts);
+            const uint8_t pairKey = (*dl)->p1(27, 5);
+            state->rdp->setTile(tile, fmt, siz, line, tmem, palette, cmt, cms, maskt, masks, shiftt, shifts, pairKey);
         }
 
         void setTileSize(State *state, DisplayList **dl) {

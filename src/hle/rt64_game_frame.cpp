@@ -949,7 +949,16 @@ namespace RT64 {
         // window may start elsewhere in each frame, as long as it is as wide and tall and every tile's moved alike: the
         // RDP samples a texcoord less the tile's start, so texcoords compared from that start (tileStart) sample the
         // same texels where they meet. With anyTexels, the texels themselves are left out: the same tiles set up the same
-        // way, whatever they hold (the next picture of an animated sprite, below).
+        // way, whatever they hold (the next picture of an animated sprite, below). Tiles of two pair keys
+        // (LoadTile::pairKey) are never the same: a port gives a rect's tile a key where it knows the rect isn't the one
+        // it looks like, and has no other field to say so in, as tiles that sample the same are the same here whatever
+        // their fields. The Mario Party ports said it with a mirror bit or the palette, then with a mask past the tile's
+        // end, and as each was left out above, black lines came back between the strips of Mario Party 2's shaken
+        // backdrops (n64hub/mario-party-trinity-recomp#327).
+        auto samePairKey = [](const DrawCallTile &a, const DrawCallTile &b) {
+            return !a.valid || !b.valid || (a.loadTile.pairKey == b.loadTile.pairKey);
+        };
+
         auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData, bool fromTileStart = false, bool anyTexels = false) {
             if (a.tileCount != b.tileCount) {
                 return false;
@@ -979,7 +988,7 @@ namespace RT64 {
                 const int aMaskt = sampledMask(ta.maskt, ta.cmt, ta.ult, ta.lrt);
                 const int bMasks = sampledMask(tb.masks, tb.cms, tb.uls, tb.lrs);
                 const int bMaskt = sampledMask(tb.maskt, tb.cmt, tb.ult, tb.lrt);
-                if ((!sameTexels && !anyTexels) ||
+                if ((!sameTexels && !anyTexels) || !samePairKey(ca, cb) ||
                     (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (a.otherMode.textLUT() != b.otherMode.textLUT()) ||
                     ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
                     (aMasks != bMasks) || (aMaskt != bMaskt) ||
@@ -1297,7 +1306,9 @@ namespace RT64 {
         // pixels span: those strips went unpaired, and the frames between drew them where the game put them while the
         // strips beside them grew, the banner torn into bands. Without the row the same strips were 1.72 texels off at
         // most.
-        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false) {
+        // With cutToo, a corner on an edge that lies on its scissor's in either frame may differ where the one across from
+        // it doesn't: the game cut the rect there.
+        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false, bool cutToo = false) {
             float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
             cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs, !atScale);
             cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs, !atScale);
@@ -1313,6 +1324,20 @@ namespace RT64 {
                 }
                 const bool sameMin = (fabsf(aMin - bMin) <= within);
                 const bool sameMax = (fabsf(aMax - bMax) <= within);
+                if (cutToo && (sameMin != sameMax)) {
+                    const DrawCall &ca = *a.call;
+                    const DrawCall &cb = *b.call;
+                    const int32_t aStep = int32_t((axis == 0) ? ca.rectDsdx : ca.rectDtdy);
+                    const int32_t bStep = int32_t((axis == 0) ? cb.rectDsdx : cb.rectDtdy);
+                    const bool atUl = (axis == 0) ? ((ca.rect.ulx <= ca.scissorRect.ulx) || (cb.rect.ulx <= cb.scissorRect.ulx)) :
+                        ((ca.rect.uly <= ca.scissorRect.uly) || (cb.rect.uly <= cb.scissorRect.uly));
+                    const bool atLr = (axis == 0) ? ((ca.rect.lrx >= ca.scissorRect.lrx) || (cb.rect.lrx >= cb.scissorRect.lrx)) :
+                        ((ca.rect.lry >= ca.scissorRect.lry) || (cb.rect.lry >= cb.scissorRect.lry));
+                    if ((aStep > 0) && (bStep > 0) && (sameMin ? atLr : atUl)) {
+                        continue;
+                    }
+                }
+
                 if (either ? (!sameMin && !sameMax) : (!sameMin || !sameMax)) {
                     return false;
                 }
@@ -2256,7 +2281,33 @@ namespace RT64 {
         };
 
         // A look-alike of another size whose edges follow it (edgesFollow) and moved alike (edgeAlike), but not another
-        // rect's own (above), and its own where that moved alike.
+        // rect's own (above), and its own where that moved alike. Its own that is the same rect rounded otherwise
+        // (roundedAlike) need only have moved as little as one of the same size does (movedLess): a strip a few rows
+        // high moves farther than its height, which edgesFollow doesn't take. Mario Party 2's Rainbow Run scrolls its
+        // sky, strips of 3 and 2 rows drawn 1.42 times as large in a wide window, 5.75 pixels a game frame, and each
+        // strip's height, 4.25 pixels or 4.5, 2.75 or 3, turned over as its edges were rounded to quarter pixels: of
+        // 57 strips on the screen 21 did in one game frame. The most of them followed the strips they meet (below), and
+        // the others were drawn where the game put them while the rest slid, a black line beside each. A strip come in at
+        // one end and one gone at the other break the order the rects' own are found by, and those between have none:
+        // there it is its own that is drawn next to the same strip in both frames, before it or after it (besideAlike),
+        // whatever that strip's scale: the game fits a strip's texels to its rounded height, so the thin ones are drawn
+        // at 0.70 texels a pixel in one frame and 0.79 in the next, and the strip between two of those had none beside
+        // it of the same look.
+        auto besideAlike = [&](size_t r, size_t j) {
+            auto alikeAt = [&](size_t c, size_t p) {
+                if ((c >= curRects.size()) || (p >= prevRects.size())) {
+                    return false;
+                }
+
+                const DrawCall &a = *curRects[c].call;
+                const DrawCall &b = *prevRects[p].call;
+                const bool sameScale = (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy);
+                return sameTiles(a, b) && sameCorners(curRects[c], prevRects[p], true, !sameScale);
+            };
+
+            return (curOwn[r] == prevRects.size()) && (((r > 0) && (j > 0) && alikeAt(r - 1, j - 1)) || alikeAt(r + 1, j + 1));
+        };
+
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
@@ -2269,7 +2320,8 @@ namespace RT64 {
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j, alike) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
-                    sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) || !edgesFollow(curRects[r], prevRects[j]))
+                    sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
+                    (!edgesFollow(curRects[r], prevRects[j]) && (((j != curOwn[r]) && !besideAlike(r, j)) || !movedLess(curCall, prevCall) || !roundedAlike(r, j))))
                 {
                     continue;
                 }
@@ -2378,7 +2430,13 @@ namespace RT64 {
         thread_local std::vector<FixedRect> curPrevRect;
         curJoined.assign(curRects.size(), false);
         curPrevRect.resize(curRects.size());
-        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
+        for (size_t n = 0; (n < (curRects.size() * 2)) && !untextured; n++) {
+            // Then, of those left, one cut at the screen's edge in either frame, its corners there apart (cutToo). Mario
+            // Party 2 zooms the picture behind Totem Pole Pound's winner, strips of 9 and 10 rows, and in the game frame
+            // the one at the top was first cut there (3 to 13, then 0 to 7) it went unpaired: the frames between drew it
+            // at its new place while the strips under it moved up from 12 to 6, a black line between them.
+            const bool cutToo = (n >= curRects.size());
+            const size_t r = cutToo ? (n - curRects.size()) : n;
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
             }
@@ -2389,7 +2447,7 @@ namespace RT64 {
                 const DrawCall &prevCall = *prevRects[j].call;
                 const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
                 if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
-                    !sameTilesIn(curCall, curData, prevCall, prevData, true) || !sameCorners(curRects[r], prevRects[j], false, true))
+                    !sameTilesIn(curCall, curData, prevCall, prevData, true) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
                 {
                     continue;
                 }
@@ -2935,7 +2993,9 @@ namespace RT64 {
         // left, 20 pixels past the 4:3 picture and well inside the scissor, a few texels narrower as it crosses there:
         // of another look and size than the one before it, each paired with nothing, was drawn where the game put it,
         // and jumped ahead of its layer in the frames between, and the column beside it, whose place the one before it
-        // still held unpaired, was taken for a new one and held (n64hub/mario-party-3-recomp#467).
+        // still held unpaired, was taken for a new one and held (n64hub/mario-party-3-recomp#467). Strips of two pair keys
+        // are not one (samePairKey): this pass doesn't compare looks, and it alone still moved a few of the strips of
+        // Mario Party 2's Grab Bag, whose backdrop the game shakes and the port keys, away from the rest.
         auto stripSpan = [](const DrawData &data, uint32_t rawVertex, float *span) {
             const float *tc = &data.triTcFloats[rawVertex * 2];
             span[0] = span[2] = tc[0];
@@ -2953,6 +3013,12 @@ namespace RT64 {
             const DrawCall &p = *pr.call;
             if ((c.rectDsdx != p.rectDsdx) || (c.rectDtdy != p.rectDtdy) || (c.rectDsdx <= 0) || (c.rectDtdy <= 0)) {
                 return false;
+            }
+
+            for (size_t t = 0; (t < std::min(c.tileCount, p.tileCount)) && (c.tileIndex + t < curData.callTiles.size()) && (p.tileIndex + t < prevData.callTiles.size()); t++) {
+                if (!samePairKey(curData.callTiles[c.tileIndex + t], prevData.callTiles[p.tileIndex + t])) {
+                    return false;
+                }
             }
 
             float cs[4], ps[4];

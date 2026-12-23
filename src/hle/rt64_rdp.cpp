@@ -382,7 +382,7 @@ namespace RT64 {
         }
     }
 
-    void RDP::setTile(uint8_t tile, uint8_t fmt, uint8_t siz, uint16_t line, uint16_t tmem, uint8_t palette, uint8_t cmt, uint8_t cms, uint8_t maskt, uint8_t masks, uint8_t shiftt, uint8_t shifts) {
+    void RDP::setTile(uint8_t tile, uint8_t fmt, uint8_t siz, uint16_t line, uint16_t tmem, uint8_t palette, uint8_t cmt, uint8_t cms, uint8_t maskt, uint8_t masks, uint8_t shiftt, uint8_t shifts, uint8_t pairKey) {
 #ifdef LOG_TILE_METHODS
         RT64_LOG_PRINTF("RDP::setTile(tile %u, fmt %u, siz %u, line %u, tmem %u, palette %u, cmt %u, cms %u, maskt %u, masks %u, shiftt %u, shifts %u)", tile, fmt, siz, line, tmem, palette, cmt, cms, maskt, masks, shiftt, shifts);
 #endif
@@ -401,6 +401,7 @@ namespace RT64 {
         t.maskt = maskt;
         t.shifts = shifts;
         t.shiftt = shiftt;
+        t.pairKey = pairKey;
         state->updateDrawStatusAttribute(DrawAttribute::Texture);
     }
 

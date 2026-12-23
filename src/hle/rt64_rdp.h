@@ -164,7 +164,7 @@ namespace RT64 {
         void setCombine(uint64_t combine);
         void pushCombine();
         void popCombine();
-        void setTile(uint8_t tile, uint8_t fmt, uint8_t siz, uint16_t line, uint16_t tmem, uint8_t palette, uint8_t cmt, uint8_t cms, uint8_t maskt, uint8_t masks, uint8_t shiftt, uint8_t shifts);
+        void setTile(uint8_t tile, uint8_t fmt, uint8_t siz, uint16_t line, uint16_t tmem, uint8_t palette, uint8_t cmt, uint8_t cms, uint8_t maskt, uint8_t masks, uint8_t shiftt, uint8_t shifts, uint8_t pairKey = 0);
         void setTileSize(uint8_t tile, uint16_t uls, uint16_t ult, uint16_t lrs, uint16_t lrt);
         void clearTileReplacementHash(uint8_t tile);
         void setTileReplacementHash(uint8_t tile, uint64_t replacementHash);
