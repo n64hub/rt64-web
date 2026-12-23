@@ -103,7 +103,8 @@ namespace RT64 {
 
         // newestFrameFirst's refreshes on the desktop (threadPresent()): the refresh the last game frame's first present
         // was shown at, how many presents that frame had, and the game's frame period, measured over the frames queued
-        // since frameAnchor (frameAnchorCount of them) a period apart. presentLog: RT64_FRAME_LOG prints a line per present.
+        // since frameAnchor (frameAnchorCount of them) a period apart. framesAhead: how many frames in a row were drawn a
+        // refresh and a quarter or more before their own. presentLog: RT64_FRAME_LOG prints a line per present.
         bool presentLog = false;
         Timestamp frameRefresh;
         uint32_t frameRefreshCount = 0;
@@ -111,6 +112,7 @@ namespace RT64 {
         Timestamp frameAnchor;
         Timestamp frameLastQueued;
         uint32_t frameAnchorCount = 0;
+        uint32_t framesAhead = 0;
         std::array<Timestamp, PRESENT_QUEUE_SIZE> queuedAt;
 
         // Adds the time until the end of its scope to a phase, while present-stats is on.

@@ -505,6 +505,11 @@ namespace RT64 {
             break;
         }
 
+#   if !defined(__EMSCRIPTEN__)
+        // The present queue plans the presents, and keeps them close behind the frames, itself (PresentQueue::threadPresent()).
+        workloadConfig.presentsPlanned = ext.sharedResources->enhancementConfig.presentation.newestFrameFirst;
+#   endif
+
         // Store the rate that was chosen for the configuration.
         ext.sharedResources->targetRate = workloadConfig.targetRate;
 
@@ -1773,7 +1778,7 @@ namespace RT64 {
                                 const uint32_t prevTargetIndex = targetSlot + ((prevFrameCounters.available - 1 - targetSlot) / targetSlots) * targetSlots;
                                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
-                                    frameReduction = frameReduction || (prevFrameCounters.presented <= prevTargetIndex);
+                                    frameReduction = frameReduction || (!workloadConfig.presentsPlanned && (prevFrameCounters.presented <= prevTargetIndex));
 #                               if RT64_GAME_FRAME_WORKLOADS
                                     // Only while a present holds them (InterpolatedFrameCounters::inUse).
                                     return (prevFrameCounters.presented > prevTargetIndex) || !prevFrameCounters.inUse;
