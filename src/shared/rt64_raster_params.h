@@ -21,9 +21,10 @@ namespace interop {
 #endif
     struct RasterParams {
         uint renderIndex;
-        // Three words, not a uint3: WGSL starts a vec3 on 16 bytes, which would move what follows it.
+        // Three words, never a uint3: WGSL starts a vec3 on 16 bytes, which would move what follows it.
         uint padding0;
-        uint padding1;
+        // The depth a triangle is clipped past (RT64_VIEWPORT_FAR_CLIP, FramebufferRenderer::addFramebuffer()).
+        float farDepth;
         uint padding2;
         float2 screenScale;
         float2 screenOffset;

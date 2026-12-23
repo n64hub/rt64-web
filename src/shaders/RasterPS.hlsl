@@ -158,7 +158,15 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     // This max range was determined by using a test ROM against an LLE implementation.
     // FIXME: This should be turned off for non-F3D microcodes.
     const bool simulateDepthClipF3D = true;
-    const float MaxDepth = simulateDepthClipF3D && !renderFlagRect(rp.flags) && !zSourcePrim ? (1022.0f / 1024.0f) : 1.0f;
+#if VIEWPORT_FAR_CLIP
+    // RT64_VIEWPORT_FAR_CLIP: the RSP clips at the far plane, whose depth is the viewport's scale plus its offset: 1022 of
+    // 1024 for the usual 511 and 511, as the test ROM's, but 1023 for Turok 2's 1023 and 0, whose last fogged stretch
+    // before the far plane was cut off.
+    const float FarClipDepth = gConstants.farDepth;
+#else
+    const float FarClipDepth = 1022.0f / 1024.0f;
+#endif
+    const float MaxDepth = simulateDepthClipF3D && !renderFlagRect(rp.flags) && !zSourcePrim ? FarClipDepth : 1.0f;
     
     // FIXME: This can be implemented by checking feature support for the API and embedding the depth bounds into the pipeline.
     const bool pipelineDepthBounds = false;
