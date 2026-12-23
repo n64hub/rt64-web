@@ -2920,10 +2920,14 @@ namespace RT64 {
         }
 
         // A textured rect left unpaired whose texels changed, of the same size and scale as a rect of the frame before
-        // that nothing paired with, its tiles set up the same way (sameTilesIn's anyTexels), less than four times its
-        // longer side away each way and less than half the scissor, where no other rect of either frame has tiles set
-        // up so, is the next picture of an animated sprite: it is drawn between where it was and here, with this
-        // frame's texels, and nothing of it slides. A sprite the game animates by loading another picture into its
+        // that nothing paired with, its tiles set up the same way (sameTilesIn's anyTexels), less than half the scissor
+        // away, where no other rect of either frame has tiles set up so, is the next picture of an animated sprite: it
+        // is drawn between where it was and here, with this frame's texels, and nothing of it slides. Less than its
+        // longer side away each way, or less than four times that where a paired rect it overlaps moved with it, by
+        // the same amount within a pixel (carried): a sprite alone that goes farther than its own size as its picture
+        // changes was put in another place. Mario Party 3's Ridiculous Relay hops the picture of the button to press
+        // from one side of the player to the other, 66 pixels for its 35, and it was drawn halfway, over the player
+        // (n64hub/mario-party-trinity-recomp#334). A sprite the game animates by loading another picture into its
         // texture has no texels in common with the one before, so it was drawn where the game put it while what moved
         // with it was drawn between: Mario Party 2's player icons on its hanging signs change pose every few game
         // frames as the signs swing in, and on each change an icon jumped ahead of its sign for a game frame, onto the
@@ -2931,13 +2935,32 @@ namespace RT64 {
         // counter that changed, is one of many set up alike.
         thread_local std::vector<bool> curNextPicture;
         curNextPicture.assign(curRects.size(), false);
+        auto carried = [&](const DrawCall &cur, const DrawCall &prev) {
+            for (size_t c = 0; c < curRects.size(); c++) {
+                if (curFound[c] == prevRects.size()) {
+                    continue;
+                }
+
+                const FixedRect &by = curRects[c].call->gameRect;
+                const FixedRect &from = prevRects[curFound[c]].call->gameRect;
+                if ((by.ulx < cur.gameRect.lrx) && (by.lrx > cur.gameRect.ulx) && (by.uly < cur.gameRect.lry) && (by.lry > cur.gameRect.uly) &&
+                    (abs((from.ulx - by.ulx) - (prev.gameRect.ulx - cur.gameRect.ulx)) <= 4) &&
+                    (abs((from.uly - by.uly) - (prev.gameRect.uly - cur.gameRect.uly)) <= 4))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
             }
 
             const DrawCall &curCall = *curRects[r].call;
-            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly) * 4;
+            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly);
             auto setUpAlike = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
                 return sameSize(a, b) && (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy) && sameTilesIn(a, aData, b, bData, false, true);
             };
@@ -2956,8 +2979,9 @@ namespace RT64 {
             }
 
             const DrawCall &prevCall = *prevRects[next].call;
-            if (sameTiles(curCall, prevCall) || (abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) >= side) ||
-                (abs(prevCall.gameRect.uly - curCall.gameRect.uly) >= side) || !withinHalfScissor(curCall, prevCall))
+            const int32_t away = std::max(abs(prevCall.gameRect.ulx - curCall.gameRect.ulx), abs(prevCall.gameRect.uly - curCall.gameRect.uly));
+            if (sameTiles(curCall, prevCall) || (away >= (side * 4)) || !withinHalfScissor(curCall, prevCall) ||
+                ((away >= side) && !carried(curCall, prevCall)))
             {
                 continue;
             }
