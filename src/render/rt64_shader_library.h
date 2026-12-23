@@ -56,6 +56,7 @@ namespace RT64 {
         ShaderRecord textureDecode;
         ShaderRecord textureCopy;
         ShaderRecord textureResolve;
+        ShaderRecord textureSample;
         ShaderRecord videoInterfaceLinear;
         ShaderRecord videoInterfaceNearest;
         ShaderRecord videoInterfacePixel;

@@ -128,15 +128,18 @@ namespace RT64 {
             RenderFramebuffer *dstFramebuffer;
             RenderDescriptorSet *descriptorSet;
             interop::TextureCopyCB pushConstants;
+            bool singleSample = false; // Reads the target's first sample instead of its resolved texture.
         };
 
         struct CommandListCopies {
             std::vector<CommandListCopyRegion> cmdListCopyRegions;
             std::set<RenderTarget *> copyRegionTargets;
+            std::set<RenderTarget *> singleSampleTargets;
 
             void clear() {
                 cmdListCopyRegions.clear();
                 copyRegionTargets.clear();
+                singleSampleTargets.clear();
             }
         };
 
@@ -193,7 +196,7 @@ namespace RT64 {
         bool regionsTMEMUseTileCopy(uint64_t tileCopyId) const;
         uint64_t tileCopySource(uint64_t tileCopyId, uint32_t tmem) const;
         void createTileCopySetup(RenderWorker *renderWorker, const FramebufferOperation &op, hlslpp::float2 resolutionScale, RenderTargetManager &targetManager, std::unordered_set<RenderTarget *> *resizedTargets);
-        void createTileCopyRecord(RenderWorker *renderWorker, const FramebufferOperation &op, const FramebufferStorage &fbStorage, RenderTargetManager &targetManager,
+        void createTileCopyRecord(RenderWorker *renderWorker, const FramebufferOperation &op, const std::vector<FramebufferOperation> &operations, const FramebufferStorage &fbStorage, RenderTargetManager &targetManager,
             hlslpp::float2 resolutionScale, uint32_t maxFbPairIndex, CommandListCopies &cmdListCopies, CommandListDiscards &cmdListDiscards, const ShaderLibrary *shaderLibrary);
 
         void reinterpretTileSetup(RenderWorker *renderWorker, const FramebufferOperation &op, hlslpp::float2 resolutionScale, bool usesHDR);

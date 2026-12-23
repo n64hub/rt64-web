@@ -222,9 +222,23 @@ namespace RT64 {
         }
     }
 
-    void FramebufferManager::createTileCopyRecord(RenderWorker *renderWorker, const FramebufferOperation &op, const FramebufferStorage &fbStorage,
-        RenderTargetManager &targetManager, const hlslpp::float2 resolutionScale, uint32_t maxFbPairIndex, CommandListCopies &cmdListCopies,
-        CommandListDiscards &cmdListDiscards, const ShaderLibrary *shaderLibrary)
+    // Whether a tile copy's bytes are split into IA8's two halves by one of the operations. Averaging the samples of two
+    // such bytes doesn't average their halves: between 0x00 and 0x74, whose alpha is 4, halfway is 0x3A, whose alpha is 10.
+    static bool tileCopyReadAsIA8(const std::vector<FramebufferOperation> &operations, uint64_t tileId) {
+        for (const FramebufferOperation &op : operations) {
+            if ((op.type == FramebufferOperation::Type::ReinterpretTile) && (op.reinterpretTile.srcId == tileId) &&
+                (op.reinterpretTile.srcSiz == G_IM_SIZ_8b) && (op.reinterpretTile.dstSiz == G_IM_SIZ_8b) && (op.reinterpretTile.dstFmt == G_IM_FMT_IA))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    void FramebufferManager::createTileCopyRecord(RenderWorker *renderWorker, const FramebufferOperation &op, const std::vector<FramebufferOperation> &operations,
+        const FramebufferStorage &fbStorage, RenderTargetManager &targetManager, const hlslpp::float2 resolutionScale, uint32_t maxFbPairIndex,
+        CommandListCopies &cmdListCopies, CommandListDiscards &cmdListDiscards, const ShaderLibrary *shaderLibrary)
     {
         // Texture for tile copy must exist.
         TileCopy &tileCopy = tileCopies[op.createTileCopy.id];
@@ -261,30 +275,42 @@ namespace RT64 {
             fbIt->second.discardLastWrite();
         }
 
-        // Resolve the target if necessary.
-        colorTarget.resolveTarget(renderWorker, shaderLibrary);
-
-        cmdListCopies.copyRegionTargets.insert(&colorTarget);
+        // Resolve the target if necessary. A tile that will be read as IA8 takes the target's first sample as it is instead.
+        const bool singleSample = colorTarget.usesResolve() && (fbIt->second.siz == G_IM_SIZ_8b) && tileCopyReadAsIA8(operations, op.createTileCopy.id);
+        if (singleSample) {
+            cmdListCopies.singleSampleTargets.insert(&colorTarget);
+        }
+        else {
+            colorTarget.resolveTarget(renderWorker, shaderLibrary);
+            cmdListCopies.copyRegionTargets.insert(&colorTarget);
+        }
 
         const uint32_t srcRight = std::min(tileCopy.left + tileCopy.usedWidth, static_cast<uint32_t>(colorTarget.width));
         const uint32_t srcBottom = std::min(tileCopy.top + tileCopy.usedHeight, static_cast<uint32_t>(colorTarget.height));
         CommandListCopyRegion copyRegion = {};
-        copyRegion.srcTexture = colorTarget.getResolvedTexture();
+        copyRegion.srcTexture = singleSample ? colorTarget.texture.get() : colorTarget.getResolvedTexture();
         copyRegion.dstTexture = tileCopy.texture.get();
+        copyRegion.singleSample = singleSample;
 
         if (tileCopy.needsDiscard) {
             cmdListDiscards.cmdListDiscards.emplace_back(tileCopy.texture.get());
             tileCopy.needsDiscard = false;
         }
 
-        if (colorTarget.textureCopyDescSet == nullptr) {
+        if (singleSample) {
+            if (colorTarget.textureResolveDescSet == nullptr) {
+                colorTarget.textureResolveDescSet = std::make_unique<TextureCopyDescriptorSet>(renderWorker->device);
+                colorTarget.textureResolveDescSet->setTexture(colorTarget.textureResolveDescSet->gInput, colorTarget.texture.get(), RenderTextureLayout::SHADER_READ, colorTarget.textureView.get());
+            }
+        }
+        else if (colorTarget.textureCopyDescSet == nullptr) {
             colorTarget.textureCopyDescSet = std::make_unique<TextureCopyDescriptorSet>(renderWorker->device);
             colorTarget.textureCopyDescSet->setTexture(colorTarget.textureCopyDescSet->gInput, colorTarget.getResolvedTexture(), RenderTextureLayout::SHADER_READ, colorTarget.getResolvedTextureView());
         }
 
         assert(tileCopy.framebuffer != nullptr);
         copyRegion.dstFramebuffer = tileCopy.framebuffer.get();
-        copyRegion.descriptorSet = colorTarget.textureCopyDescSet->get();
+        copyRegion.descriptorSet = singleSample ? colorTarget.textureResolveDescSet->get() : colorTarget.textureCopyDescSet->get();
         copyRegion.pushConstants.uvScroll = { float(tileCopy.left), float(tileCopy.top) };
         copyRegion.pushConstants.uvScale = { float(srcRight - tileCopy.left), float(srcBottom - tileCopy.top) };
         cmdListCopies.cmdListCopyRegions.push_back(copyRegion);
@@ -1219,7 +1245,7 @@ namespace RT64 {
             }
             case FramebufferOperation::Type::CreateTileCopy: {
                 assert(fbStorage != nullptr);
-                createTileCopyRecord(renderWorker, op, *fbStorage, targetManager, resolutionScale, maxFbPairIndex, cmdListCopies, cmdListDiscards, shaderLibrary);
+                createTileCopyRecord(renderWorker, op, operations, *fbStorage, targetManager, resolutionScale, maxFbPairIndex, cmdListCopies, cmdListDiscards, shaderLibrary);
                 break;
             }
             case FramebufferOperation::Type::ReinterpretTile: {
@@ -1262,6 +1288,7 @@ namespace RT64 {
             // game that reads its framebuffer back line by line made ~200 passes a present this way. WebGPU orders its
             // copies itself, so the drivers' synchronization quirks the draws avoid (below) don't arise. The source
             // and the tile copy are both colorBufferFormat and the draw loads each texel 1:1, so a copy writes the same.
+            // A multisampled source can't be copied into a tile copy, so a region of a single sample is still a draw.
             const RenderTextureLayout dstLayout = RenderTextureLayout::COPY_DEST;
             const RenderTextureLayout srcLayout = RenderTextureLayout::COPY_SOURCE;
             const RenderBarrierStages copyStage = RenderBarrierStage::COPY;
@@ -1271,7 +1298,7 @@ namespace RT64 {
             const RenderBarrierStages copyStage = RenderBarrierStage::GRAPHICS;
 #       endif
             for (const CommandListCopyRegion &copy : cmdListCopies.cmdListCopyRegions) {
-                tileCopyBeforeBarriers.push_back(RenderTextureBarrier(copy.dstTexture, dstLayout));
+                tileCopyBeforeBarriers.push_back(RenderTextureBarrier(copy.dstTexture, copy.singleSample ? RenderTextureLayout::COLOR_WRITE : dstLayout));
                 tileCopyAfterBarriers.push_back(RenderTextureBarrier(copy.dstTexture, RenderTextureLayout::SHADER_READ));
             }
 
@@ -1279,10 +1306,44 @@ namespace RT64 {
                 tileCopyBeforeBarriers.emplace_back(RenderTextureBarrier(renderTarget->getResolvedTexture(), srcLayout));
             }
 
-            renderWorker->commandList->barriers(copyStage, tileCopyBeforeBarriers);
+            for (RenderTarget *renderTarget : cmdListCopies.singleSampleTargets) {
+                tileCopyBeforeBarriers.emplace_back(RenderTextureBarrier(renderTarget->texture.get(), RenderTextureLayout::SHADER_READ));
+            }
+
+            const RenderBarrierStages beforeStages = cmdListCopies.singleSampleTargets.empty() ? copyStage : (copyStage | RenderBarrierStage::GRAPHICS);
+            renderWorker->commandList->barriers(beforeStages, tileCopyBeforeBarriers);
+
+            const auto drawCopyRegions = [&](bool singleSample) {
+                const ShaderRecord &shaderRecord = singleSample ? shaderLibrary->textureSample : shaderLibrary->textureCopy;
+                renderWorker->commandList->setPipeline(shaderRecord.pipeline.get());
+                renderWorker->commandList->setGraphicsPipelineLayout(shaderRecord.pipelineLayout.get());
+                renderWorker->commandList->setVertexBuffers(0, nullptr, 0, nullptr);
+
+                RenderDescriptorSet *lastDescriptorSet = nullptr;
+                for (const CommandListCopyRegion &copy : cmdListCopies.cmdListCopyRegions) {
+                    if (copy.singleSample != singleSample) {
+                        continue;
+                    }
+
+                    renderWorker->commandList->setFramebuffer(copy.dstFramebuffer);
+                    renderWorker->commandList->setViewports(RenderViewport(0.0f, 0.0f, copy.pushConstants.uvScale.x, copy.pushConstants.uvScale.y));
+                    renderWorker->commandList->setScissors(RenderRect(0, 0, std::lround(copy.pushConstants.uvScale.x), std::lround(copy.pushConstants.uvScale.y)));
+                    if (copy.descriptorSet != lastDescriptorSet) {
+                        renderWorker->commandList->setGraphicsDescriptorSet(copy.descriptorSet, 0);
+                        lastDescriptorSet = copy.descriptorSet;
+                    }
+
+                    renderWorker->commandList->setGraphicsPushConstants(0, &copy.pushConstants);
+                    renderWorker->commandList->drawInstanced(3, 1, 0, 0);
+                }
+            };
 
 #       if defined(__EMSCRIPTEN__)
             for (const CommandListCopyRegion &copy : cmdListCopies.cmdListCopyRegions) {
+                if (copy.singleSample) {
+                    continue;
+                }
+
                 // A tile that starts past the target's edge has nothing to copy: its size wrapped below zero.
                 const float width = copy.pushConstants.uvScale.x;
                 const float height = copy.pushConstants.uvScale.y;
@@ -1300,25 +1361,12 @@ namespace RT64 {
             // Use the rasterization pipeline to copy the texture regions. Using the dedicated transfer commands does not behave consistently
             // enough across hardware to use it directly when it comes to synchronization due to unknown reasons found during testing (probably
             // due to transfer granularity or synchronization exceptions on legacy barriers when it comes to copy operations).
-            const ShaderRecord &textureCopy = shaderLibrary->textureCopy;
-            renderWorker->commandList->setPipeline(textureCopy.pipeline.get());
-            renderWorker->commandList->setGraphicsPipelineLayout(textureCopy.pipelineLayout.get());
-            renderWorker->commandList->setVertexBuffers(0, nullptr, 0, nullptr);
-
-            RenderDescriptorSet *lastDescriptorSet = nullptr;
-            for (const CommandListCopyRegion &copy : cmdListCopies.cmdListCopyRegions) {
-                renderWorker->commandList->setFramebuffer(copy.dstFramebuffer);
-                renderWorker->commandList->setViewports(RenderViewport(0.0f, 0.0f, copy.pushConstants.uvScale.x, copy.pushConstants.uvScale.y));
-                renderWorker->commandList->setScissors(RenderRect(0, 0, std::lround(copy.pushConstants.uvScale.x), std::lround(copy.pushConstants.uvScale.y)));
-                if (copy.descriptorSet != lastDescriptorSet) {
-                    renderWorker->commandList->setGraphicsDescriptorSet(copy.descriptorSet, 0);
-                    lastDescriptorSet = copy.descriptorSet;
-                }
-
-                renderWorker->commandList->setGraphicsPushConstants(0, &copy.pushConstants);
-                renderWorker->commandList->drawInstanced(3, 1, 0, 0);
-            }
+            drawCopyRegions(false);
 #       endif
+
+            if (!cmdListCopies.singleSampleTargets.empty()) {
+                drawCopyRegions(true);
+            }
 
             renderWorker->commandList->barriers(RenderBarrierStage::GRAPHICS_AND_COMPUTE, tileCopyAfterBarriers);
         }
