@@ -62,29 +62,32 @@ namespace RT64 {
 
         this->shaderCache = shaderCache;
 
-        // Set before the thread starts. Set after it, or by the thread, one that was quick to start could be told to
-        // stop as it began: it never took a shader, and waitForAll() waited for it forever.
-        threadRunning = true;
+        // Held until this returns, and loop() takes it before it sets threadRunning. A thread that was quick to start could
+        // otherwise be told to stop by the line below: it never took a shader, and waitForAll() waited for it forever.
+        const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
         thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
+        threadRunning = false;
     }
 
     RasterShaderCache::CompilationThread::~CompilationThread() {
-        {
-            // Under the queue's lock, or a thread between its check and its wait would miss it and never end.
-            const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
-            threadRunning = false;
-        }
-
+        threadRunning = false;
         shaderCache->descQueueChanged.notify_all();
         thread->join();
         thread.reset(nullptr);
     }
 
     void RasterShaderCache::CompilationThread::loop() {
+        // Wait for the constructor to be done with threadRunning.
+        {
+            const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
+        }
+
         Thread::setCurrentThreadName("RT64 Shader");
 
         // The shader compilation thread should have idle priority by default as the application can use the ubershader in the meantime.
         Thread::setCurrentThreadPriority(Thread::Priority::Idle);
+
+        threadRunning = true;
 
         while (threadRunning) {
             ShaderDescription shaderDesc;
