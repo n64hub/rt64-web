@@ -84,6 +84,8 @@ namespace RT64 {
         Timestamp presentSlot;
         // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
         uint32_t originalSlotCount = 0;
+        uint32_t originalSlotRate = 0; // The game's last known rate, which the slots keep for a few frames of an unknown one.
+        uint32_t originalSlotUnknown = 0; // The frames in a row whose rate was unknown.
         std::chrono::nanoseconds originalSlotSpare = {};
 #   if defined(_WIN32)
         // refreshTiming()'s, made when there is first more than one display.

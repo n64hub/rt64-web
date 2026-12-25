@@ -760,10 +760,25 @@ namespace RT64 {
                     presentSlot = Timestamp();
                 }
 #           else
-                // At the game's own rate, on a display at least half again as fast.
-                if ((targetRate == 0) && (viOriginalRate > 0) && ((swapChainRate * 2) >= (viOriginalRate * 3))) {
+                // At the game's own rate, on a display at least half again as fast. The rate is unknown (0) while the last
+                // three frames took different numbers of VIs, so for the few after every late frame: those keep the
+                // slots of the rate before it. No more than a few: a game that goes on alternating between frame lengths
+                // has no such rate, and slots a wrong rate apart would hold its frames back.
+                constexpr uint32_t UnknownRateFrames = 8;
+                if (viOriginalRate > 0) {
+                    originalSlotRate = viOriginalRate;
+                    originalSlotUnknown = 0;
+                }
+                else if (originalSlotUnknown < UnknownRateFrames) {
+                    originalSlotUnknown++;
+                }
+                else {
+                    originalSlotRate = 0;
+                }
+
+                if ((targetRate == 0) && (originalSlotRate > 0) && ((swapChainRate * 2) >= (originalSlotRate * 3))) {
                     PhaseTimer phaseTimer(this, PhaseSleep);
-                    waitForOriginalSlot(viOriginalRate, swapChainRate);
+                    waitForOriginalSlot(originalSlotRate, swapChainRate);
                 }
                 else {
                     presentSlot = Timestamp();
@@ -889,16 +904,17 @@ namespace RT64 {
     // 10-15 ms after the others' pace, now and then 35), so the slots stay where a late frame moved them, and the frames
     // after it wait that much longer: moved back at the next frame, as they were, each late frame was a refresh too long
     // beside one a refresh too short, and the next one late again. Only a frame more than LongSpare before its slot
-    // moves them back at once (the game's rate isn't the one it reports), and once every frame of the last
-    // OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they move
-    // earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
+    // moves them back at once (the game's rate isn't the one it reports). LongSpare is more than a game frame, since at
+    // 60 Hz the refresh a late frame moves them by is half of one, and the frames already waited some. Once every frame
+    // of the last OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they
+    // move earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
     void PresentQueue::waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate) {
         using namespace std::chrono_literals;
         constexpr std::chrono::nanoseconds Margin = 2ms;
         constexpr std::chrono::nanoseconds MaxSpare = 4ms;
         constexpr uint32_t OriginalSlotWindow = 60;
         const std::chrono::nanoseconds period(1'000'000'000 / originalRate);
-        const std::chrono::nanoseconds LongSpare = period * 3 / 4;
+        const std::chrono::nanoseconds LongSpare = period * 5 / 4;
         const Timestamp drawn = Timer::current();
         const std::chrono::nanoseconds spare = std::chrono::duration_cast<std::chrono::nanoseconds>((presentSlot + period) - drawn);
         if ((presentSlot == Timestamp()) || (spare <= 0ns) || (spare > LongSpare)) {
