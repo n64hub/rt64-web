@@ -64,6 +64,8 @@ namespace RT64 {
         lastFrameEndedNext = false;
         heldWorkloadId = 0;
         emptyEndedFrames = 0;
+        emptyEndedMisses = 0;
+        endsFramesEmpty = false;
         lastShownDrawn = 0;
         emptyAfterShown = false;
 #   endif
@@ -169,7 +171,7 @@ namespace RT64 {
         bool writerWaited = false;
         bool offscreen = false;
         uint32_t drawnCount = 0;
-        const bool drawnEndsAtEmpty = lastFrameEndedNext && (lastFrameDrawnCount > 0) && (emptyEndedFrames >= EmptyEndedFrames);
+        const bool drawnEndsAtEmpty = lastFrameEndedNext && (lastFrameDrawnCount > 0) && endsFramesEmpty;
         for (int c = startCursor; c != writeCursor; c = (c + 1) % queueSize) {
             const Workload &workload = workloads[c];
             if (workload.paused) {
@@ -218,12 +220,15 @@ namespace RT64 {
                 // before is cut there and its rest drawn as the frame after it, as at a wait (lastFrameCut).
                 //
                 // A game that ends each frame with a workload that draws nothing, right after its last that draws the
-                // framebuffer the VI shows (emptyEndedFrames), has its frames end there instead (above), however many
+                // framebuffer the VI shows (endsFramesEmpty), has its frames end there instead (above), however many
                 // workloads they draw in: Mario Party 3's Parasol Plummet draws each frame in two RSP tasks, or three,
                 // and an empty one, the count changing every second or so as the players fall. By the count, a frame of
                 // three after frames of two was cut after its second, its third drawn as a game frame of its own, and a
                 // frame of two after frames of three was held for a third until the next frame began. Each was a frame
-                // shown twice or one skipped, and the wall the players fall past stopped or stepped twice as far.
+                // shown twice or one skipped, and the wall the players fall past stopped or stepped twice as far. One frame
+                // that ends otherwise doesn't change that: a new scene of Mario Party's that begins in the framebuffer the
+                // last one ended in did, and its first frame of three tasks, after black ones of one, was cut at the first
+                // and shown so, its background without its characters or the black cover over it.
                 if (!drawnEndsAtEmpty && lastFrameEndedNext && workload.drawsShown && (lastFrameDrawnCount > 0) &&
                     (shownFbAddress != lastFrameShownFbAddress) && (drawnCount >= lastFrameDrawnCount))
                 {
@@ -1310,6 +1315,8 @@ namespace RT64 {
         int frameBeforeCursor = -1;
         bool lastFrameDrawnEnd = false;
         bool mergeRest = false;
+        // The frame is one the game left unfinished, which no present shows.
+        bool frameUnfinished = false;
         bool keepFrameBefore = false;
         int64_t lastFrameLogicalTicks = 0;
         int64_t lastFrameDisplayTicks = 0;
@@ -1356,6 +1363,7 @@ namespace RT64 {
                     // every other frame.
                     uint32_t drawnCount = 0;
                     uint32_t shownFbAddress = 0;
+                    const bool endedFramesEmpty = endsFramesEmpty;
                     for (uint32_t i = 0; i < frameWorkloadCount; i++) {
                         const Workload &frameWorkload = workloads[(threadCursor + i) % workloads.size()];
                         drawnCount += (frameWorkload.fbPairCount > 0) ? 1 : 0;
@@ -1364,17 +1372,23 @@ namespace RT64 {
                         // Whether the game ends its frames with a workload that draws nothing (emptyEndedFrames): one that
                         // draws nothing right after one that draws the framebuffer the VI shows counts a frame so ended, and
                         // one that draws that framebuffer again after it, or another with none between, starts the count
-                        // over.
+                        // over, and is a miss (EmptyEndedMisses).
                         if (frameWorkload.fbPairCount == 0) {
                             if ((lastShownDrawn != 0) && !emptyAfterShown) {
                                 emptyAfterShown = true;
                                 emptyEndedFrames = std::min(emptyEndedFrames + 1, EmptyEndedFrames);
+                                if (emptyEndedFrames >= EmptyEndedFrames) {
+                                    endsFramesEmpty = true;
+                                    emptyEndedMisses = 0;
+                                }
                             }
                         }
                         else if (frameWorkload.drawsShown) {
                             const bool sameShown = (frameWorkload.shownFbAddress == lastShownDrawn);
                             if ((lastShownDrawn != 0) && (emptyAfterShown == sameShown)) {
                                 emptyEndedFrames = 0;
+                                emptyEndedMisses = std::min(emptyEndedMisses + 1, EmptyEndedMisses);
+                                endsFramesEmpty = endsFramesEmpty && (emptyEndedMisses < EmptyEndedMisses);
                             }
 
                             lastShownDrawn = frameWorkload.shownFbAddress;
@@ -1384,6 +1398,14 @@ namespace RT64 {
 
                     const bool frameRest = lastFrameCut && (shownFbAddress != 0) && (shownFbAddress == lastFrameShownFbAddress) &&
                         (shownFbAddress != frameBeforeShownFbAddress);
+
+                    // A frame the game left unfinished: one of a game that ends its frames with a workload that draws
+                    // nothing, where the next frame began, or its hold ran out, without it and it has fewer that draw than
+                    // the frame before. No present shows it (below): the one before is whole. Mario Party ends a scene so now
+                    // and then, and its last frame was shown without the black cover that had closed over the one before.
+                    frameUnfinished = endedFramesEmpty && ((frameEnd == GameFrameEnd::NextFrame) || (frameEnd == GameFrameEnd::HeldLimit)) &&
+                        !frameRest && (shownFbAddress != 0) && !emptyAfterShown && (drawnCount < lastFrameDrawnCount);
+
                     if (frameRest) {
                         lastFrameDrawnCount += drawnCount;
                     }
@@ -1563,6 +1585,16 @@ namespace RT64 {
                         }
                     }
                 }
+
+#           if RT64_GAME_FRAME_WORKLOADS
+                // Of a frame the game left unfinished, no frames are interpolated, and the presents go on showing what the
+                // one before it drew.
+                if (frameUnfinished) {
+                    interpolationTargetKey = RenderTargetKey();
+                    frameColorImages = ext.sharedResources->colorImageAddressVector;
+                    frameShownAddress = ext.sharedResources->colorImageShownAddress;
+                }
+#           endif
 
                 float prevFrameWeight = 0.0f;
                 float curFrameWeight = 1.0f;
