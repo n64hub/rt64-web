@@ -60,6 +60,10 @@ namespace RT64 {
     // (WorkloadQueue::endedGameFrame(), emptyEndedFrames).
     constexpr uint32_t EmptyEndedFrames = 8;
 
+    // How many times a game known to end its frames so may do otherwise, with no EmptyEndedFrames in a row between, before
+    // it no longer counts as one (endsFramesEmpty): it does once or twice at a change of scene.
+    constexpr uint32_t EmptyEndedMisses = 3;
+
     // Why a game frame ended (WorkloadQueue::endedGameFrame()), as RT64_FRAME_LOG prints it.
     enum class GameFrameEnd {
         Present,
@@ -165,10 +169,13 @@ namespace RT64 {
 
         // How many game frames in a row, up to EmptyEndedFrames, the game has ended with a workload that draws nothing
         // right after its last that draws the framebuffer the VI shows, before the next frame draws another
-        // (WorkloadQueue::renderThreadLoop): such a game's frames that end once drawn end there (endedGameFrame()).
+        // (WorkloadQueue::renderThreadLoop): such a game's frames that end once drawn end there (endedGameFrame()), once
+        // there were EmptyEndedFrames and until it missed EmptyEndedMisses times (endsFramesEmpty, emptyEndedMisses).
         // The framebuffer the VI shows that the last workload that draws it drew, and whether one that draws nothing
         // came after it.
         uint32_t emptyEndedFrames = 0;
+        uint32_t emptyEndedMisses = 0;
+        bool endsFramesEmpty = false;
         uint32_t lastShownDrawn = 0;
         bool emptyAfterShown = false;
         mutable std::chrono::steady_clock::time_point heldSince;
