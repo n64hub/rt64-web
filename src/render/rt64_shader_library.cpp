@@ -46,6 +46,7 @@
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.wgsl.h"
 #   include "shaders/TextureCopyPS.hlsl.wgsl.h"
 #   include "shaders/TextureDecodeCS.hlsl.wgsl.h"
+#   include "shaders/TextureResolveSample0PS.hlsl.wgsl.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.wgsl.h"
 #   include "shaders/TextureResolveSamples4XPS.hlsl.wgsl.h"
 #   include "shaders/TextureResolveSamples8XPS.hlsl.wgsl.h"
@@ -94,6 +95,7 @@
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.spirv.h"
 #   include "shaders/TextureCopyPS.hlsl.spirv.h"
 #   include "shaders/TextureDecodeCS.hlsl.spirv.h"
+#   include "shaders/TextureResolveSample0PS.hlsl.spirv.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.spirv.h"
 #   include "shaders/TextureResolveSamples4XPS.hlsl.spirv.h"
 #   include "shaders/TextureResolveSamples8XPS.hlsl.spirv.h"
@@ -145,6 +147,7 @@
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.dxil.h"
 #   include "shaders/TextureCopyPS.hlsl.dxil.h"
 #   include "shaders/TextureDecodeCS.hlsl.dxil.h"
+#   include "shaders/TextureResolveSample0PS.hlsl.dxil.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.dxil.h"
 #   include "shaders/TextureResolveSamples4XPS.hlsl.dxil.h"
 #   include "shaders/TextureResolveSamples8XPS.hlsl.dxil.h"
@@ -193,6 +196,7 @@
 #   include "shaders/RtCopyDepthToColor8XPS.hlsl.metal.h"
 #   include "shaders/TextureCopyPS.hlsl.metal.h"
 #   include "shaders/TextureDecodeCS.hlsl.metal.h"
+#   include "shaders/TextureResolveSample0PS.hlsl.metal.h"
 #   include "shaders/TextureResolveSamples2XPS.hlsl.metal.h"
 #   include "shaders/TextureResolveSamples4XPS.hlsl.metal.h"
 #   include "shaders/TextureResolveSamples8XPS.hlsl.metal.h"
@@ -1079,6 +1083,14 @@ namespace RT64 {
             pipelineDesc.vertexShader = fullScreenVertexShader.get();
             pipelineDesc.pixelShader = pixelShader.get();
             textureResolve.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+            // Texture Sample. Copies the first sample of a multisampled texture as it is.
+            textureSample.pipelineLayout = layoutBuilder.create(device);
+
+            std::unique_ptr<RenderShader> samplePixelShader = device->createShader(CREATE_SHADER_INPUTS(TextureResolveSample0PS, "PSMain", shaderFormat));
+            pipelineDesc.pipelineLayout = textureSample.pipelineLayout.get();
+            pipelineDesc.pixelShader = samplePixelShader.get();
+            textureSample.pipeline = device->createGraphicsPipeline(pipelineDesc);
         }
     }
 };

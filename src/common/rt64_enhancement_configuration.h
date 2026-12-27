@@ -26,6 +26,10 @@ namespace RT64 {
             // own refresh first, so the new frame waits a refresh more. Off unless a game sets it (its input lag option).
             bool newestFrameFirst = false;
 
+            // How many times as fast as its console the game runs just now (a fast-forward): its frames come that many
+            // times as often as the VIs each takes say, which the frames interpolated and the presents are timed by.
+            uint32_t gameSpeed = 1;
+
             bool removeBlackBorders;
         };
         

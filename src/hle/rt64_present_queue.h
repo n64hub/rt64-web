@@ -20,6 +20,7 @@
 #define PRESENT_QUEUE_SIZE 4
 
 namespace RT64 {
+    struct DisplayRefresh;
     struct WorkloadQueue;
 
     struct PresentQueue {
@@ -83,7 +84,13 @@ namespace RT64 {
         Timestamp presentSlot;
         // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
         uint32_t originalSlotCount = 0;
+        uint32_t originalSlotRate = 0; // The game's last known rate, which the slots keep for a few frames of an unknown one.
+        uint32_t originalSlotUnknown = 0; // The frames in a row whose rate was unknown.
         std::chrono::nanoseconds originalSlotSpare = {};
+#   if defined(_WIN32)
+        // refreshTiming()'s, made when there is first more than one display.
+        std::unique_ptr<DisplayRefresh> displayRefresh;
+#   endif
 
         // present-stats (?present-stats): when each present was queued, and where the present thread's time went in the
         // game frames since it last waited for one or dropped one, which it prints at each one it drops (threadLoop()).
@@ -98,7 +105,8 @@ namespace RT64 {
 
         // newestFrameFirst's refreshes on the desktop (threadPresent()): the refresh the last game frame's first present
         // was shown at, how many presents that frame had, and the game's frame period, measured over the frames queued
-        // since frameAnchor (frameAnchorCount of them) a period apart. presentLog: RT64_FRAME_LOG prints a line per present.
+        // since frameAnchor (frameAnchorCount of them) a period apart. framesAhead: how many frames in a row were drawn a
+        // refresh and a quarter or more before their own. presentLog: RT64_FRAME_LOG prints a line per present.
         bool presentLog = false;
         Timestamp frameRefresh;
         uint32_t frameRefreshCount = 0;
@@ -106,6 +114,7 @@ namespace RT64 {
         Timestamp frameAnchor;
         Timestamp frameLastQueued;
         uint32_t frameAnchorCount = 0;
+        uint32_t framesAhead = 0;
         std::array<Timestamp, PRESENT_QUEUE_SIZE> queuedAt;
 
         // Adds the time until the end of its scope to a phase, while present-stats is on.
@@ -129,6 +138,7 @@ namespace RT64 {
         void setup(const External &ext);
         void threadPresent(const Present &present, bool &swapChainValid);
         void skipInterpolation();
+        bool refreshTiming(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period);
         void waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate);
         void pace(bool presentDropped);
         void resetBusyFrames();

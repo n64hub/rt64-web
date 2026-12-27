@@ -25,6 +25,10 @@ namespace RT64 {
         uint16_t ult;
         uint16_t lrs;
         uint16_t lrt;
+
+        // The top five bits of a G_SETTILE's second word, which the RDP doesn't read: 0 from a game, and set by a port
+        // to say which rects are the same thing. matchRectScrolls pairs a textured rect only with one of the same key.
+        uint8_t pairKey;
     };
 
     extern void to_json(json &j, const LoadTile &loadTile);

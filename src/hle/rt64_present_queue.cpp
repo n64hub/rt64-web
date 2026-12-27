@@ -11,6 +11,7 @@
 #   include <emscripten.h>
 #endif
 
+#include "rt64_display_refresh.h"
 #include "rt64_workload_queue.h"
 
 #if defined(_WIN32)
@@ -374,9 +375,25 @@ namespace RT64 {
         // Each frame's first is planned a tenth of a millisecond earlier than that, so the refreshes come ahead of the
         // game's swaps and wait for them, rather than drifting behind and adding lag; one drawn after its refresh moves
         // them on to itself. A frame's presents give way to a newer frame only once it is due.
-        const bool planned = newestFrameFirst && (framesToPresent > 1) && (targetRate > 0) &&
-            (viOriginalRate > 0) && (targetRate > viOriginalRate);
+        //
+        // On the display's own refreshes a plan moves by whole ones, so a frame drawn just after its refresh moves it a
+        // whole one on: the frame before stays up for two, and the frames after it wait up to a refresh more. That is
+        // kept, since a plan moved straight back is late again at the next frame that takes a little longer. It moves
+        // back a refresh, by a frame's last present left out, once each frame of AheadSeconds was drawn a refresh and a
+        // quarter early (so the next slow one isn't late there), or at once when one is drawn a whole game frame early
+        // (after a stall, or where the display is slower than the game). RT64's own way back, a frame interpolated less
+        // in the next game frame whenever one waits for a present (frameReduction in WorkloadQueue), isn't used with
+        // newestFrameFirst: a refresh of spare set it off at once, and a 30 fps game's frame at 60 Hz then had one
+        // present, for two refreshes, planned on none. The plan started again at the edge it had left, was late there
+        // again, and so on: Mario Party 3's hub at 60 Hz left 80 of 45 s' 2700 refreshes without a new frame in one play
+        // and none in another, as the game's start fell in the refresh.
+        // A display less than twice as fast as the game has one present for some game frames and two for others (a game
+        // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
+        // end the plan.
+        const bool planned = newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
+            ((framesToPresent > 1) || ((framesToPresent == 1) && (targetRate < (viOriginalRate * 2))));
         const int32_t plannedCount = framesToPresent;
+        constexpr uint32_t AheadSeconds = 10;
         std::chrono::nanoseconds plannedPeriod{};
         bool plannedOnRefreshes = false;
         if (planned) {
@@ -420,17 +437,18 @@ namespace RT64 {
             // Where the compositor says when the display refreshes and its rate is the one presented at, the refreshes
             // are its own: each present planned in the middle of one, so that the 1-2 ms its wake and its draw take
             // after the plan (as measured at 120 Hz) still make that refresh and not the next, and a period apart.
-            // Off them, a steady plan still went out 7-9 ms apart and a refresh now and then got two or none.
+            // Off them, a steady plan still went out 7-9 ms apart and a refresh now and then got two or none. A frame
+            // drawn up to an eighth of a refresh after the middle still makes it too, so it doesn't move the plan on.
             Timestamp vblank;
             std::chrono::nanoseconds refresh(0);
             const std::chrono::nanoseconds targetPeriod(1'000'000'000 / targetRate);
-            if (compositorRefresh(swapChainRate, vblank, refresh) && (refresh > (targetPeriod * 49 / 50)) &&
+            if (refreshTiming(swapChainRate, vblank, refresh) && (refresh > (targetPeriod * 49 / 50)) &&
                 (refresh < (targetPeriod * 51 / 50))) {
                 const int64_t r = refresh.count();
                 const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(slot - vblank).count() % r) + r) % r;
                 const int64_t shift = (r / 2) - phase;
                 slot += std::chrono::duration_cast<Timestamp::duration>(std::chrono::nanoseconds(shift));
-                while ((slot < now) || ((presentRefresh != Timestamp()) && (slot < (presentRefresh + refresh / 2)))) {
+                while (((slot + refresh / 8) < now) || ((presentRefresh != Timestamp()) && (slot < (presentRefresh + refresh / 2)))) {
                     slot += std::chrono::duration_cast<Timestamp::duration>(refresh);
                 }
 
@@ -445,7 +463,21 @@ namespace RT64 {
             frameRefresh = Timestamp();
             frameAnchorCount = 0;
             frameLastQueued = Timestamp();
+            framesAhead = 0;
         }
+
+        // Whether a present of a newer game frame than this one is queued, and drawn.
+        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
+        const auto newerFrame = [&]() {
+            const std::scoped_lock cursorLock(cursorMutex);
+            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
+                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
+                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
+                }
+            }
+
+            return NoNewer;
+        };
 
         // The refresh this present of the game frame waited for, if it was planned.
         Timestamp plannedRefresh;
@@ -491,18 +523,6 @@ namespace RT64 {
                     // presents queued after this one are this frame's again (a VI that shows it once more) until one of a
                     // newer workload.
                     if (newestFrameFirst && (i > 0)) {
-                        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
-                        auto newerFrame = [&]() {
-                            const std::scoped_lock cursorLock(cursorMutex);
-                            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
-                                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
-                                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
-                                }
-                            }
-
-                            return NoNewer;
-                        };
-
                         interpolatedLock.unlock();
                         bool newerDue = true;
                         if (planned) {
@@ -519,9 +539,22 @@ namespace RT64 {
                                 plannedRefresh += std::chrono::duration_cast<Timestamp::duration>(moved);
                             }
 
+                            const bool lastPlanned = (i == (plannedCount - 1));
+                            if (lastPlanned) {
+                                Timer::preciseSleepUntil(plannedRefresh - plannedPeriod / 4);
+                                framesAhead = (newerFrame() == NewerDrawn) ? (framesAhead + 1) : 0;
+                            }
+
                             Timer::preciseSleepUntil(plannedRefresh);
                             const Timestamp nextDue = frameRefresh + plannedPeriod * plannedCount - std::chrono::microseconds(100);
                             newerDue = (Timer::current() + plannedPeriod / 2) >= nextDue;
+
+                            // Left out for the next frame, and the plan moves back a refresh.
+                            if (!newerDue && lastPlanned && (framesAhead > (viOriginalRate * AheadSeconds))) {
+                                framesAhead = 0;
+                                frameRefreshCount = uint32_t(i);
+                                newerDue = true;
+                            }
                         }
                         else if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
                             PhaseTimer sleepTimer(this, PhaseSleep);
@@ -572,6 +605,11 @@ namespace RT64 {
                 if (planned) {
                     PhaseTimer sleepTimer(this, PhaseSleep);
                     Timer::preciseSleepUntil(plannedRefresh);
+
+                    // The next frame is drawn already, a whole game frame early: this one's last present is left out.
+                    if (newerFrame() == NewerDrawn) {
+                        framesAhead = viOriginalRate * AheadSeconds;
+                    }
                 }
             }
 #       endif
@@ -726,10 +764,25 @@ namespace RT64 {
                     presentSlot = Timestamp();
                 }
 #           else
-                // At the game's own rate, on a display at least half again as fast.
-                if ((targetRate == 0) && (viOriginalRate > 0) && ((swapChainRate * 2) >= (viOriginalRate * 3))) {
+                // At the game's own rate, on a display at least half again as fast. The rate is unknown (0) while the last
+                // three frames took different numbers of VIs, so for the few after every late frame: those keep the
+                // slots of the rate before it. No more than a few: a game that goes on alternating between frame lengths
+                // has no such rate, and slots a wrong rate apart would hold its frames back.
+                constexpr uint32_t UnknownRateFrames = 8;
+                if (viOriginalRate > 0) {
+                    originalSlotRate = viOriginalRate;
+                    originalSlotUnknown = 0;
+                }
+                else if (originalSlotUnknown < UnknownRateFrames) {
+                    originalSlotUnknown++;
+                }
+                else {
+                    originalSlotRate = 0;
+                }
+
+                if ((targetRate == 0) && (originalSlotRate > 0) && ((swapChainRate * 2) >= (originalSlotRate * 3))) {
                     PhaseTimer phaseTimer(this, PhaseSleep);
-                    waitForOriginalSlot(viOriginalRate, swapChainRate);
+                    waitForOriginalSlot(originalSlotRate, swapChainRate);
                 }
                 else {
                     presentSlot = Timestamp();
@@ -818,6 +871,30 @@ namespace RT64 {
 #   endif
     }
 
+    // The refreshes of the display the window is on, for the presents planned above and the slots below. The compositor
+    // times one display's for every window, so with more than one display they can be another's, at another rate or
+    // with its blanks at other moments: there the window's own display is timed instead (DisplayRefresh), and the
+    // compositor's are taken only where that can't be. Without its display's refreshes a slot keeps the game's period
+    // but drifts through the refresh as the two clocks differ, and while the slots are near its edge each present makes
+    // it or misses it by chance: at 30 on a 60 Hz display beside a 120 Hz one, three 45 s plays of Mario Party 3's hub
+    // showed 96, 32 and 0 of their 1350 frames for 1 or 3 refreshes, in bunches, and with the window's own display
+    // timed 12 (frames that were late), 0 and 0.
+    bool PresentQueue::refreshTiming(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period) {
+#   if defined(_WIN32)
+        if ((swapChainRate > 0) && (ext.appWindow != nullptr) && (GetSystemMetrics(SM_CMONITORS) > 1)) {
+            if (displayRefresh == nullptr) {
+                displayRefresh = std::make_unique<DisplayRefresh>();
+            }
+
+            if (displayRefresh->timing(ext.appWindow->windowHandle, swapChainRate, vblank, period)) {
+                return true;
+            }
+        }
+#   endif
+
+        return compositorRefresh(swapChainRate, vblank, period);
+    }
+
     // At the game's own rate (Framerate Original) nothing else spaces the presents: each went out as soon as its frame
     // was drawn, and the display showed it from its next refresh, so a frame drawn a few ms sooner or later than the one
     // before could reach a refresh sooner or later too. Excitebike 64, 30 frames a second at 120 Hz and 4K, showed 27-155
@@ -831,16 +908,17 @@ namespace RT64 {
     // 10-15 ms after the others' pace, now and then 35), so the slots stay where a late frame moved them, and the frames
     // after it wait that much longer: moved back at the next frame, as they were, each late frame was a refresh too long
     // beside one a refresh too short, and the next one late again. Only a frame more than LongSpare before its slot
-    // moves them back at once (the game's rate isn't the one it reports), and once every frame of the last
-    // OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they move
-    // earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
+    // moves them back at once (the game's rate isn't the one it reports). LongSpare is more than a game frame, since at
+    // 60 Hz the refresh a late frame moves them by is half of one, and the frames already waited some. Once every frame
+    // of the last OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they
+    // move earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
     void PresentQueue::waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate) {
         using namespace std::chrono_literals;
         constexpr std::chrono::nanoseconds Margin = 2ms;
         constexpr std::chrono::nanoseconds MaxSpare = 4ms;
         constexpr uint32_t OriginalSlotWindow = 60;
         const std::chrono::nanoseconds period(1'000'000'000 / originalRate);
-        const std::chrono::nanoseconds LongSpare = period * 3 / 4;
+        const std::chrono::nanoseconds LongSpare = period * 5 / 4;
         const Timestamp drawn = Timer::current();
         const std::chrono::nanoseconds spare = std::chrono::duration_cast<std::chrono::nanoseconds>((presentSlot + period) - drawn);
         if ((presentSlot == Timestamp()) || (spare <= 0ns) || (spare > LongSpare)) {
@@ -855,7 +933,7 @@ namespace RT64 {
 
         Timestamp vblank;
         std::chrono::nanoseconds refresh(0);
-        const bool onRefreshes = compositorRefresh(swapChainRate, vblank, refresh);
+        const bool onRefreshes = refreshTiming(swapChainRate, vblank, refresh);
         if (onRefreshes) {
             const int64_t r = refresh.count();
             const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(presentSlot - vblank).count() % r) + r) % r;

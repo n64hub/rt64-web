@@ -2164,6 +2164,12 @@ namespace RT64 {
             workload.viOriginalRate = viHistory.logicalRateFromFactors();
         }
 
+        // A game run faster than its console sends its frames that much sooner. Taken for its usual 30 a second, one run
+        // three times as fast had four frames interpolated and planned over 33 ms on a 120 Hz display for each game frame
+        // of 11 ms: in Mario Party 2's Bumper Balls 42 of its 90 frames a second were shown, with 71 presents a second
+        // and 45 gaps of more than 20 ms in 3 s. Timed by its real rate, all 90 are shown, with 114 presents and 2 gaps.
+        workload.viOriginalRate *= std::max(ext.enhancementConfig->presentation.gameSpeed, 1U);
+
         if (viHistory.top().vi.visible()) {
             workload.viFbSize = viHistory.top().vi.fbSize();
             workload.viPixelAspect = viHistory.top().vi.pixelAspect();

@@ -133,10 +133,16 @@ namespace RT64 {
         struct CommandListCopies {
             std::vector<CommandListCopyRegion> cmdListCopyRegions;
             std::set<RenderTarget *> copyRegionTargets;
+            std::set<uint64_t> tilesReadAsIA8;
+            std::vector<CommandListCopyRegion> sampleRegions; // Of a multisampled target's first sample.
+            std::set<RenderTarget *> sampleRegionTargets;
 
             void clear() {
                 cmdListCopyRegions.clear();
                 copyRegionTargets.clear();
+                tilesReadAsIA8.clear();
+                sampleRegions.clear();
+                sampleRegionTargets.clear();
             }
         };
 

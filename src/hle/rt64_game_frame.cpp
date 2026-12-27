@@ -538,6 +538,153 @@ namespace RT64 {
     }
 #endif
 
+    // Whether the vertices of two frames are the same thing moving, not a buffer the game filled with something else:
+    // none moved further than the largest side of the box they span, and those paired in order are each other. A buffer
+    // refilled with as many other vertices of the same model (a golf course's terrain, its chunks in another order as a
+    // flyover pans) passes the first test, and the frames between would draw each vertex on its way to another's place,
+    // the model torn into loose triangles. So a sample of up to 64 of the vertices that moved is each checked against
+    // every vertex of the frame before, and one that has another of those at less than a quarter of the distance to its
+    // pair is paired with something else; 3 or more such, and one in 20 of the sample, and they aren't the same thing. A
+    // mesh that moves or bends keeps each vertex nearest to its own last place. Only those that moved are sampled: a
+    // model that holds still and draws its parts in another order (a Paper Mario house's walls, sorted by depth, two of
+    // them swapped from one frame to the next) moves only the vertices of the parts that swapped, which a sample of all
+    // of them mostly missed, and the frames between drew each of those walls halfway to the other's place, a wall gone
+    // and a beam across the room. A part that moves on a model that holds still (a door) may now find its new place near
+    // another vertex's last one, and then moves only on the game's own frames: never torn, at worst at the game's rate.
+    static bool verticesMoveAsOne(const DrawData &curDrawData, uint32_t curVertexIndex, const DrawData &prevDrawData, uint32_t prevVertexIndex, uint32_t vertexCount) {
+        const float *curPosFloatsRef = &curDrawData.posFloats[curVertexIndex * 3];
+        const float *prevPosFloatsRef = &prevDrawData.posFloats[prevVertexIndex * 3];
+        float minPos[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        float maxPos[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        float maxMove = 0.0f;
+        uint32_t movedCount = 0;
+        for (uint32_t i = 0; i < vertexCount; i++) {
+            bool moved = false;
+            for (uint32_t j = 0; j < 3; j++) {
+                const float pos = curPosFloatsRef[i * 3 + j];
+                minPos[j] = std::min(minPos[j], pos);
+                maxPos[j] = std::max(maxPos[j], pos);
+                maxMove = std::max(maxMove, fabsf(pos - prevPosFloatsRef[i * 3 + j]));
+                moved = moved || (pos != prevPosFloatsRef[i * 3 + j]);
+            }
+
+            movedCount += moved ? 1 : 0;
+        }
+
+        const float extent = std::max(std::max(maxPos[0] - minPos[0], maxPos[1] - minPos[1]), maxPos[2] - minPos[2]);
+        auto distanceSquared = [](const float *a, const float *b) {
+            const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+            return (x * x) + (y * y) + (z * z);
+        };
+
+        auto pairedInOrder = [&]() {
+            const uint32_t sampleStep = std::max(movedCount / 64, 1U);
+            uint32_t movedIndex = 0;
+            uint32_t sampled = 0;
+            uint32_t mispaired = 0;
+            for (uint32_t i = 0; i < vertexCount; i++) {
+                const float *curPos = &curPosFloatsRef[i * 3];
+                const float *prevPos = &prevPosFloatsRef[i * 3];
+                if ((curPos[0] == prevPos[0]) && (curPos[1] == prevPos[1]) && (curPos[2] == prevPos[2])) {
+                    continue;
+                }
+
+                if ((movedIndex++ % sampleStep) != 0) {
+                    continue;
+                }
+
+                const float limit = distanceSquared(curPos, prevPos) / 16.0f;
+                for (uint32_t j = 0; j < vertexCount; j++) {
+                    if (distanceSquared(curPos, &prevPosFloatsRef[j * 3]) < limit) {
+                        mispaired++;
+                        break;
+                    }
+                }
+
+                sampled++;
+            }
+
+            return (mispaired < 3) || ((mispaired * 20) < sampled);
+        };
+
+        // Nor when their texture coordinates changed other than all by the same amount (a scroll): that is
+        // another picture's quad, not the same one moving. Paper Mario keeps a quad for each size of sprite
+        // raster, its texture coordinates spanning the raster, and draws a sprite's frame on the one of its size;
+        // moved from the last frame's quad, the frames between drew the new frame's picture on a quad sized
+        // between the two, the sprite stretched and squashed on every other frame drawn as it walked.
+        auto texcoordsReshaped = [&]() {
+            const float *curTcRef = &curDrawData.tcFloats[curVertexIndex * 2];
+            const float *prevTcRef = &prevDrawData.tcFloats[prevVertexIndex * 2];
+            const float du = curTcRef[0] - prevTcRef[0];
+            const float dv = curTcRef[1] - prevTcRef[1];
+            for (uint32_t i = 1; i < vertexCount; i++) {
+                if ((fabsf((curTcRef[i * 2 + 0] - prevTcRef[i * 2 + 0]) - du) > 1e-3f) || (fabsf((curTcRef[i * 2 + 1] - prevTcRef[i * 2 + 1]) - dv) > 1e-3f)) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
+        return (maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder();
+    }
+
+#if RT64_SKIP_PLACE_SWAPS
+    // Whether a mesh whose vertices changed is still the frame before's, some of it come or gone: at least half of the
+    // points of the one with more of them, and 8 or more, are where the other frame has a vertex too. A map a game draws
+    // in one call adds and drops lines as the player turns, under a matrix that turns them all. Also counts the vertices
+    // at the end of both that neither frame has in the other's (movedTail), after the last one they share: what else the
+    // game draws in that mesh and moves itself (the map's arrow).
+    static bool keepsMostVertices(const DrawData &curDrawData, uint32_t curTransformIndex, const DrawData &prevDrawData, uint32_t prevTransformIndex, uint32_t &movedTail) {
+        thread_local std::vector<TransformPlace> curPoints;
+        thread_local std::vector<TransformPlace> prevPoints;
+        const uint32_t curCount = curDrawData.worldTransformVertexCount(curTransformIndex);
+        const uint32_t prevCount = prevDrawData.worldTransformVertexCount(prevTransformIndex);
+        const uint32_t MinShared = 8;
+        movedTail = 0;
+        if ((curCount < MinShared) || (prevCount < MinShared)) {
+            return false;
+        }
+
+        auto pointAt = [](const DrawData &drawData, uint32_t vertexIndex) {
+            const float *pos = &drawData.posFloats[vertexIndex * 3];
+            return TransformPlace{ pos[0], pos[1], pos[2] };
+        };
+
+        auto collectPoints = [&](const DrawData &drawData, uint32_t vertexIndex, uint32_t vertexCount, std::vector<TransformPlace> &points) {
+            points.clear();
+            for (uint32_t i = 0; i < vertexCount; i++) {
+                points.emplace_back(pointAt(drawData, vertexIndex + i));
+            }
+
+            std::sort(points.begin(), points.end());
+            points.erase(std::unique(points.begin(), points.end()), points.end());
+        };
+
+        const uint32_t curIndex = curDrawData.worldTransformVertexIndices[curTransformIndex];
+        const uint32_t prevIndex = prevDrawData.worldTransformVertexIndices[prevTransformIndex];
+        collectPoints(curDrawData, curIndex, curCount, curPoints);
+        collectPoints(prevDrawData, prevIndex, prevCount, prevPoints);
+        size_t shared = 0;
+        for (const TransformPlace &point : curPoints) {
+            shared += std::binary_search(prevPoints.begin(), prevPoints.end(), point) ? 1 : 0;
+        }
+
+        if ((shared < MinShared) || ((shared * 2) < std::max(curPoints.size(), prevPoints.size()))) {
+            return false;
+        }
+
+        while ((movedTail < std::min(curCount, prevCount)) &&
+            !std::binary_search(prevPoints.begin(), prevPoints.end(), pointAt(curDrawData, curIndex + curCount - 1 - movedTail)) &&
+            !std::binary_search(curPoints.begin(), curPoints.end(), pointAt(prevDrawData, prevIndex + prevCount - 1 - movedTail)))
+        {
+            movedTail++;
+        }
+
+        return true;
+    }
+#endif
+
     TransformMatchResult computeTransformMatch(const hlslpp::float4x4 &curTransform, const hlslpp::float4x4 &curViewProj, const hlslpp::float4x4 &prevTransform, const hlslpp::float4x4 &prevViewProj, const RigidBody *prevRigidBody) {
         TransformMatchResult matchResult;
 
@@ -949,7 +1096,16 @@ namespace RT64 {
         // window may start elsewhere in each frame, as long as it is as wide and tall and every tile's moved alike: the
         // RDP samples a texcoord less the tile's start, so texcoords compared from that start (tileStart) sample the
         // same texels where they meet. With anyTexels, the texels themselves are left out: the same tiles set up the same
-        // way, whatever they hold (the next picture of an animated sprite, below).
+        // way, whatever they hold (the next picture of an animated sprite, below). Tiles of two pair keys
+        // (LoadTile::pairKey) are never the same: a port gives a rect's tile a key where it knows the rect isn't the one
+        // it looks like, and has no other field to say so in, as tiles that sample the same are the same here whatever
+        // their fields. The Mario Party ports said it with a mirror bit or the palette, then with a mask past the tile's
+        // end, and as each was left out above, black lines came back between the strips of Mario Party 2's shaken
+        // backdrops (n64hub/mario-party-trinity-recomp#327).
+        auto samePairKey = [](const DrawCallTile &a, const DrawCallTile &b) {
+            return !a.valid || !b.valid || (a.loadTile.pairKey == b.loadTile.pairKey);
+        };
+
         auto sameTilesIn = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData, bool fromTileStart = false, bool anyTexels = false) {
             if (a.tileCount != b.tileCount) {
                 return false;
@@ -979,7 +1135,7 @@ namespace RT64 {
                 const int aMaskt = sampledMask(ta.maskt, ta.cmt, ta.ult, ta.lrt);
                 const int bMasks = sampledMask(tb.masks, tb.cms, tb.uls, tb.lrs);
                 const int bMaskt = sampledMask(tb.maskt, tb.cmt, tb.ult, tb.lrt);
-                if ((!sameTexels && !anyTexels) ||
+                if ((!sameTexels && !anyTexels) || !samePairKey(ca, cb) ||
                     (ta.fmt != tb.fmt) || (ta.siz != tb.siz) || (a.otherMode.textLUT() != b.otherMode.textLUT()) ||
                     ((ta.siz == G_IM_SIZ_4b) && (a.otherMode.textLUT() != G_TT_NONE) && (ta.palette != tb.palette)) ||
                     (aMasks != bMasks) || (aMaskt != bMaskt) ||
@@ -1297,7 +1453,9 @@ namespace RT64 {
         // pixels span: those strips went unpaired, and the frames between drew them where the game put them while the
         // strips beside them grew, the banner torn into bands. Without the row the same strips were 1.72 texels off at
         // most.
-        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false) {
+        // With cutToo, a corner on an edge that lies on its scissor's in either frame may differ where the one across from
+        // it doesn't: the game cut the rect there.
+        auto sameCorners = [&](const RectCall &a, const RectCall &b, bool either, bool atScale = false, bool cutToo = false) {
             float aMins[2], aMaxs[2], bMins[2], bMaxs[2];
             cornerTexcoords(*a.call, &curData.triTcFloats[a.rawVertex * 2], aMins, aMaxs, !atScale);
             cornerTexcoords(*b.call, &prevData.triTcFloats[b.rawVertex * 2], bMins, bMaxs, !atScale);
@@ -1313,6 +1471,20 @@ namespace RT64 {
                 }
                 const bool sameMin = (fabsf(aMin - bMin) <= within);
                 const bool sameMax = (fabsf(aMax - bMax) <= within);
+                if (cutToo && (sameMin != sameMax)) {
+                    const DrawCall &ca = *a.call;
+                    const DrawCall &cb = *b.call;
+                    const int32_t aStep = int32_t((axis == 0) ? ca.rectDsdx : ca.rectDtdy);
+                    const int32_t bStep = int32_t((axis == 0) ? cb.rectDsdx : cb.rectDtdy);
+                    const bool atUl = (axis == 0) ? ((ca.rect.ulx <= ca.scissorRect.ulx) || (cb.rect.ulx <= cb.scissorRect.ulx)) :
+                        ((ca.rect.uly <= ca.scissorRect.uly) || (cb.rect.uly <= cb.scissorRect.uly));
+                    const bool atLr = (axis == 0) ? ((ca.rect.lrx >= ca.scissorRect.lrx) || (cb.rect.lrx >= cb.scissorRect.lrx)) :
+                        ((ca.rect.lry >= ca.scissorRect.lry) || (cb.rect.lry >= cb.scissorRect.lry));
+                    if ((aStep > 0) && (bStep > 0) && (sameMin ? atLr : atUl)) {
+                        continue;
+                    }
+                }
+
                 if (either ? (!sameMin && !sameMax) : (!sameMin || !sameMax)) {
                     return false;
                 }
@@ -1753,6 +1925,63 @@ namespace RT64 {
             }
         }
 
+        // A look-alike of a rect's exact size that moved farther than its shorter side is not the rect moved where either
+        // of the two has a look-alike in the other frame, the same texels at a corner each way, a quarter as far or less
+        // away and a quarter pixel wider, narrower, taller or shorter: that is the rect, its edges rounded otherwise
+        // where it moved. A row of strips whose width is not a whole number of quarter pixels has strips of two sizes
+        // in turn, and as the row scrolls each takes the other size. Mario Party 3's Vine With Me fills a wide window
+        // with canopy rows of strips 174.375 pixels wide, 697 and 698 quarter pixels in turn: in the game frames where
+        // they turned over, the strips of one size were the size of the ones beside them the frame before, the step of a
+        // strip's width was the move they shared, and the frames between drew the row most of a strip from the rest of
+        // the canopy, five rows of each player's half in some 30 game frames of a race. A strip come in at a row's end
+        // took the one beside it the same way, by the nearest look-alike. Refused, each strip pairs with itself below, by
+        // its edges. How far each rect's nearest such look-alike is, is found once, when first asked for.
+        thread_local std::vector<int32_t> curRounded;
+        thread_local std::vector<int32_t> prevRounded;
+        curRounded.assign(curRects.size(), -1);
+        prevRounded.assign(prevRects.size(), -1);
+        auto farthestMove = [](const DrawCall &a, const DrawCall &b) {
+            return std::max(abs(a.gameRect.ulx - b.gameRect.ulx), abs(a.gameRect.uly - b.gameRect.uly));
+        };
+
+        auto roundedAlike = [&](size_t c, size_t j) {
+            const DrawCall &a = *curRects[c].call;
+            const DrawCall &b = *prevRects[j].call;
+            const int32_t wider = abs((a.gameRect.lrx - a.gameRect.ulx) - (b.gameRect.lrx - b.gameRect.ulx));
+            const int32_t taller = abs((a.gameRect.lry - a.gameRect.uly) - (b.gameRect.lry - b.gameRect.uly));
+            return (wider <= 1) && (taller <= 1) && ((wider + taller) > 0) && sameLook(a, b) && sameCorners(curRects[c], prevRects[j], true);
+        };
+
+        auto roundedNearer = [&](size_t c, size_t j) {
+            const DrawCall &a = *curRects[c].call;
+            const int32_t move = farthestMove(a, *prevRects[j].call);
+            if (untextured || (move <= std::min(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly))) {
+                return false;
+            }
+
+            if (curRounded[c] < 0) {
+                curRounded[c] = INT32_MAX;
+                for (size_t k = 0; k < prevRects.size(); k++) {
+                    const int32_t distance = farthestMove(a, *prevRects[k].call);
+                    if ((distance < curRounded[c]) && roundedAlike(c, k)) {
+                        curRounded[c] = distance;
+                    }
+                }
+            }
+
+            if (prevRounded[j] < 0) {
+                prevRounded[j] = INT32_MAX;
+                for (size_t k = 0; k < curRects.size(); k++) {
+                    const int32_t distance = farthestMove(*curRects[k].call, *prevRects[j].call);
+                    if ((distance < prevRounded[j]) && roundedAlike(k, j)) {
+                        prevRounded[j] = distance;
+                    }
+                }
+            }
+
+            return std::min(curRounded[c], prevRounded[j]) <= (move / 4);
+        };
+
         // Look-alikes that moved together pair by the move they share: where three or more textured rects still
         // unpaired drew the same textures at the same size and scale, the move (in quarter pixels, less than their
         // longer side each way) that takes the most of them onto a rect of the frame before with their look, within an
@@ -1790,6 +2019,7 @@ namespace RT64 {
         // 8 to 10 of them as they came in at the screen's edge, took 5 of 8 and 6 of 9 with their far move, and held
         // still in the frames between: of the 189 groups the room's two turns tried, the mean let 11 more take a far
         // move, each within 25 pixels of the group's, and turned away 4, each 40 pixels or more from it.
+        // A move takes no rect onto a look-alike that is another rounded to its size (roundedNearer).
         if (!untextured) {
             thread_local std::vector<size_t> groupCur;
             thread_local std::vector<size_t> groupPrev;
@@ -1870,7 +2100,7 @@ namespace RT64 {
                         for (size_t j : groupPrev) {
                             const DrawCall &a = *curRects[c].call;
                             const DrawCall &b = *prevRects[j].call;
-                            if (movedLess(a, b) || (farther && fartherMove(a, b))) {
+                            if ((movedLess(a, b) || (farther && fartherMove(a, b))) && !roundedNearer(c, j)) {
                                 groupMoves.emplace_back(a.gameRect.ulx - b.gameRect.ulx, a.gameRect.uly - b.gameRect.uly);
                             }
                         }
@@ -1893,7 +2123,10 @@ namespace RT64 {
 
                             int32_t least = INT32_MAX;
                             for (size_t j : groupPrev) {
-                                least = std::min(least, offBy(c, j, move.first, move.second));
+                                const int32_t moveOff = offBy(c, j, move.first, move.second);
+                                if ((moveOff < least) && (moveOff <= takenBy) && !roundedNearer(c, j)) {
+                                    least = moveOff;
+                                }
                             }
 
                             if (least <= takenBy) {
@@ -1991,7 +2224,7 @@ namespace RT64 {
                         }
 
                         for (size_t j : groupPrev) {
-                            const int32_t off = (prevUsed[j] || !mayPair(c, j)) ? INT32_MAX : offBy(c, j, bestX, bestY);
+                            const int32_t off = (prevUsed[j] || !mayPair(c, j) || roundedNearer(c, j)) ? INT32_MAX : offBy(c, j, bestX, bestY);
                             if (off < least) {
                                 least = off;
                                 leastC = c;
@@ -2045,7 +2278,7 @@ namespace RT64 {
                             const int32_t dy = a.gameRect.uly - b.gameRect.uly;
                             const int32_t off = abs(dx - nearX) + abs(dy - nearY);
                             if ((nearest < INT32_MAX) && !prevUsed[j] && (!ownHolds(c) || (curOwn[c] == j)) && (off < least) && (fartherMove(a, b) || movedLess(a, b)) && movesAlike(a, dx, dy, nearX, nearY) &&
-                                sameCorners(curRects[c], prevRects[j], false))
+                                sameCorners(curRects[c], prevRects[j], false) && !roundedNearer(c, j))
                             {
                                 least = off;
                                 leastJ = j;
@@ -2095,7 +2328,7 @@ namespace RT64 {
             // The nearest look-alike, but not one that is another rect's own (drawn in its place in the order): that
             // rect moved farther than it, and a cut pass below pairs it. Mario Party 2's tree room turning drew an apple
             // new at the window's top beside one cut there, took the cut one's own for the new one, and shook the cut
-            // one on its leaves.
+            // one on its leaves. Nor one that is another rect rounded to this one's size (roundedNearer).
             int32_t nearest = INT32_MAX;
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
@@ -2104,7 +2337,7 @@ namespace RT64 {
                 }
 
                 const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly);
-                if (distance < nearest) {
+                if ((distance < nearest) && !roundedNearer(r, j)) {
                     nearest = distance;
                     curFound[r] = j;
                 }
@@ -2195,7 +2428,33 @@ namespace RT64 {
         };
 
         // A look-alike of another size whose edges follow it (edgesFollow) and moved alike (edgeAlike), but not another
-        // rect's own (above), and its own where that moved alike.
+        // rect's own (above), and its own where that moved alike. Its own that is the same rect rounded otherwise
+        // (roundedAlike) need only have moved as little as one of the same size does (movedLess): a strip a few rows
+        // high moves farther than its height, which edgesFollow doesn't take. Mario Party 2's Rainbow Run scrolls its
+        // sky, strips of 3 and 2 rows drawn 1.42 times as large in a wide window, 5.75 pixels a game frame, and each
+        // strip's height, 4.25 pixels or 4.5, 2.75 or 3, turned over as its edges were rounded to quarter pixels: of
+        // 57 strips on the screen 21 did in one game frame. The most of them followed the strips they meet (below), and
+        // the others were drawn where the game put them while the rest slid, a black line beside each. A strip come in at
+        // one end and one gone at the other break the order the rects' own are found by, and those between have none:
+        // there it is its own that is drawn next to the same strip in both frames, before it or after it (besideAlike),
+        // whatever that strip's scale: the game fits a strip's texels to its rounded height, so the thin ones are drawn
+        // at 0.70 texels a pixel in one frame and 0.79 in the next, and the strip between two of those had none beside
+        // it of the same look.
+        auto besideAlike = [&](size_t r, size_t j) {
+            auto alikeAt = [&](size_t c, size_t p) {
+                if ((c >= curRects.size()) || (p >= prevRects.size())) {
+                    return false;
+                }
+
+                const DrawCall &a = *curRects[c].call;
+                const DrawCall &b = *prevRects[p].call;
+                const bool sameScale = (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy);
+                return sameTiles(a, b) && sameCorners(curRects[c], prevRects[p], true, !sameScale);
+            };
+
+            return (curOwn[r] == prevRects.size()) && (((r > 0) && (j > 0) && alikeAt(r - 1, j - 1)) || alikeAt(r + 1, j + 1));
+        };
+
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
@@ -2208,7 +2467,8 @@ namespace RT64 {
             for (size_t j = 0; j < prevRects.size(); j++) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j, alike) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
-                    sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) || !edgesFollow(curRects[r], prevRects[j]))
+                    sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
+                    (!edgesFollow(curRects[r], prevRects[j]) && (((j != curOwn[r]) && !besideAlike(r, j)) || !movedLess(curCall, prevCall) || !roundedAlike(r, j))))
                 {
                     continue;
                 }
@@ -2317,34 +2577,107 @@ namespace RT64 {
         thread_local std::vector<FixedRect> curPrevRect;
         curJoined.assign(curRects.size(), false);
         curPrevRect.resize(curRects.size());
-        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
-            if ((curFound[r] < prevRects.size()) || curInRow[r]) {
-                continue;
-            }
-
-            const DrawCall &curCall = *curRects[r].call;
-            int32_t nearest = INT32_MAX;
-            for (size_t j = 0; j < prevRects.size(); j++) {
-                const DrawCall &prevCall = *prevRects[j].call;
-                const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
-                if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
-                    !sameTilesIn(curCall, curData, prevCall, prevData, true) || !sameCorners(curRects[r], prevRects[j], false, true))
-                {
+        auto pairAtScale = [&](bool fromTileStart, bool cutToo) {
+            for (size_t r = 0; r < curRects.size(); r++) {
+                if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                     continue;
                 }
 
-                const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly) +
-                    abs(prevCall.gameRect.lrx - curCall.gameRect.lrx) + abs(prevCall.gameRect.lry - curCall.gameRect.lry);
-                if (distance < nearest) {
-                    nearest = distance;
-                    curFound[r] = j;
+                const DrawCall &curCall = *curRects[r].call;
+                int32_t nearest = INT32_MAX;
+                for (size_t j = 0; j < prevRects.size(); j++) {
+                    const DrawCall &prevCall = *prevRects[j].call;
+                    const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
+                    if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
+                        !sameTilesIn(curCall, curData, prevCall, prevData, fromTileStart) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
+                    {
+                        continue;
+                    }
+
+                    const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly) +
+                        abs(prevCall.gameRect.lrx - curCall.gameRect.lrx) + abs(prevCall.gameRect.lry - curCall.gameRect.lry);
+                    if (distance < nearest) {
+                        nearest = distance;
+                        curFound[r] = j;
+                    }
+                }
+
+                if (curFound[r] < prevRects.size()) {
+                    prevUsed[curFound[r]] = true;
+                    curScaled[r] = true;
                 }
             }
+        };
 
-            if (curFound[r] < prevRects.size()) {
-                prevUsed[curFound[r]] = true;
-                curScaled[r] = true;
+        // How b meets a: 1 above it, 2 below it, 3 left of it, 4 right of it, along the whole of an edge, within a pixel
+        // of it, or 0, not at all.
+        auto meetsAt = [](const FixedRect &a, const FixedRect &b) {
+            if ((abs(a.ulx - b.ulx) <= 1) && (abs(a.lrx - b.lrx) <= 1)) {
+                return (abs(b.lry - a.uly) <= 4) ? 1 : ((abs(b.uly - a.lry) <= 4) ? 2 : 0);
             }
+
+            if ((abs(a.uly - b.uly) <= 1) && (abs(a.lry - b.lry) <= 1)) {
+                return (abs(b.lrx - a.ulx) <= 4) ? 3 : ((abs(b.ulx - a.lrx) <= 4) ? 4 : 0);
+            }
+
+            return 0;
+        };
+
+        // A strip of a picture the game scales that it also drew something new into: drawn just before or just after a
+        // strip that paired at another scale and meeting it, as the rect drawn there the frame before met that strip's
+        // pair, on the same side of it, its tiles set up the same but for their texels. It is that strip, drawn between
+        // where it was and here with this frame's texels, and so is one that meets it in turn. Mario Party's speech
+        // boxes open and close as strips of rows, each layer 5 or 6 of them, and their text is drawn into the strips as
+        // they do: a strip whose text had just changed went unpaired and was drawn at the box's new size while the rest
+        // was drawn between, its row wider than the box (n64hub/mario-party-trinity-recomp#334).
+        auto pairBeside = [&]() {
+            bool more = true;
+            while (more) {
+                more = false;
+                for (size_t r = 0; r < curRects.size(); r++) {
+                    for (int side = 0; (side < 2) && (curFound[r] == prevRects.size()) && !curInRow[r]; side++) {
+                        const size_t c = (side == 0) ? (r - 1) : (r + 1);
+                        if (((side == 0) && (r == 0)) || (c >= curRects.size()) || !curScaled[c]) {
+                            continue;
+                        }
+
+                        const size_t beside = curFound[c];
+                        const size_t j = (side == 0) ? (beside + 1) : (beside - 1);
+                        if (((side == 1) && (beside == 0)) || (j >= prevRects.size()) || prevUsed[j] || ((curOwn[r] < prevRects.size()) && (j != curOwn[r]))) {
+                            continue;
+                        }
+
+                        const int at = meetsAt(curRects[c].call->rect, curRects[r].call->rect);
+                        if ((at == 0) || (at != meetsAt(prevRects[beside].call->rect, prevRects[j].call->rect)) ||
+                            !sameTilesIn(*curRects[r].call, curData, *prevRects[j].call, prevData, true, true))
+                        {
+                            continue;
+                        }
+
+                        curFound[r] = j;
+                        prevUsed[j] = true;
+                        curScaled[r] = true;
+                        more = true;
+                    }
+                }
+            }
+        };
+
+        // First with each tile's window where it was, and the strips beside those. Then, of the rects left, from the
+        // tile's start: the strips of one picture that hold nothing but its background are all alike from there. A strip
+        // of Mario Party's speech box whose text had just gone took the box's empty top strip, 56 pixels above it, for
+        // itself, and the strips that meet it here (below) were drawn halfway to there with it: a band of the box two
+        // strips high was missing for a frame as it opened (n64hub/mario-party-trinity-recomp#334). Then, of those left,
+        // one cut at the screen's edge in either frame, its corners there apart (cutToo). Mario Party 2 zooms the picture
+        // behind Totem Pole Pound's winner, strips of 9 and 10 rows, and in the game frame the one at the top was first
+        // cut there (3 to 13, then 0 to 7) it went unpaired: the frames between drew it at its new place while the strips
+        // under it moved up from 12 to 6, a black line between them.
+        if (!untextured) {
+            pairAtScale(false, false);
+            pairBeside();
+            pairAtScale(true, false);
+            pairAtScale(true, true);
+            pairBeside();
         }
 
         // Two rects paired at another scale that meet here (an edge of one on an edge of the other, overlapping along
@@ -2801,10 +3134,14 @@ namespace RT64 {
         }
 
         // A textured rect left unpaired whose texels changed, of the same size and scale as a rect of the frame before
-        // that nothing paired with, its tiles set up the same way (sameTilesIn's anyTexels), less than four times its
-        // longer side away each way and less than half the scissor, where no other rect of either frame has tiles set
-        // up so, is the next picture of an animated sprite: it is drawn between where it was and here, with this
-        // frame's texels, and nothing of it slides. A sprite the game animates by loading another picture into its
+        // that nothing paired with, its tiles set up the same way (sameTilesIn's anyTexels), less than half the scissor
+        // away, where no other rect of either frame has tiles set up so, is the next picture of an animated sprite: it
+        // is drawn between where it was and here, with this frame's texels, and nothing of it slides. Less than its
+        // longer side away each way, or less than four times that where a paired rect it overlaps moved with it, by
+        // the same amount within a pixel (carried): a sprite alone that goes farther than its own size as its picture
+        // changes was put in another place. Mario Party 3's Ridiculous Relay hops the picture of the button to press
+        // from one side of the player to the other, 66 pixels for its 35, and it was drawn halfway, over the player
+        // (n64hub/mario-party-trinity-recomp#334). A sprite the game animates by loading another picture into its
         // texture has no texels in common with the one before, so it was drawn where the game put it while what moved
         // with it was drawn between: Mario Party 2's player icons on its hanging signs change pose every few game
         // frames as the signs swing in, and on each change an icon jumped ahead of its sign for a game frame, onto the
@@ -2812,13 +3149,32 @@ namespace RT64 {
         // counter that changed, is one of many set up alike.
         thread_local std::vector<bool> curNextPicture;
         curNextPicture.assign(curRects.size(), false);
+        auto carried = [&](const DrawCall &cur, const DrawCall &prev) {
+            for (size_t c = 0; c < curRects.size(); c++) {
+                if (curFound[c] == prevRects.size()) {
+                    continue;
+                }
+
+                const FixedRect &by = curRects[c].call->gameRect;
+                const FixedRect &from = prevRects[curFound[c]].call->gameRect;
+                if ((by.ulx < cur.gameRect.lrx) && (by.lrx > cur.gameRect.ulx) && (by.uly < cur.gameRect.lry) && (by.lry > cur.gameRect.uly) &&
+                    (abs((from.ulx - by.ulx) - (prev.gameRect.ulx - cur.gameRect.ulx)) <= 4) &&
+                    (abs((from.uly - by.uly) - (prev.gameRect.uly - cur.gameRect.uly)) <= 4))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
         for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
             if ((curFound[r] < prevRects.size()) || curInRow[r]) {
                 continue;
             }
 
             const DrawCall &curCall = *curRects[r].call;
-            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly) * 4;
+            const int32_t side = std::max(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly);
             auto setUpAlike = [&](const DrawCall &a, const DrawData &aData, const DrawCall &b, const DrawData &bData) {
                 return sameSize(a, b) && (a.rectDsdx == b.rectDsdx) && (a.rectDtdy == b.rectDtdy) && sameTilesIn(a, aData, b, bData, false, true);
             };
@@ -2837,8 +3193,9 @@ namespace RT64 {
             }
 
             const DrawCall &prevCall = *prevRects[next].call;
-            if (sameTiles(curCall, prevCall) || (abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) >= side) ||
-                (abs(prevCall.gameRect.uly - curCall.gameRect.uly) >= side) || !withinHalfScissor(curCall, prevCall))
+            const int32_t away = std::max(abs(prevCall.gameRect.ulx - curCall.gameRect.ulx), abs(prevCall.gameRect.uly - curCall.gameRect.uly));
+            if (sameTiles(curCall, prevCall) || (away >= (side * 4)) || !withinHalfScissor(curCall, prevCall) ||
+                ((away >= side) && !carried(curCall, prevCall)))
             {
                 continue;
             }
@@ -2858,6 +3215,116 @@ namespace RT64 {
             workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
                 float(prevCall.rect.lrx - curCall.rect.lrx), float(prevCall.rect.lry - curCall.rect.lry)) / 4.0f;
             prevUsed[next] = true;
+            curNextPicture[r] = true;
+        }
+
+        // A textured rect still unpaired that is by its texcoords the same strip of a picture as a rect of the frame
+        // before that nothing paired with, the one and only so either way, is that strip, its texture cut a texel or a
+        // few wider or narrower: across the strip, the same rows (or columns) and texcoords, along it, the texcoord it
+        // begins at within a texel, as many texels within one and a half, less than a quarter of its length away, at
+        // the same scale; where one end of it is cut in either frame (its texcoord moved there and not at the other end,
+        // the cut one's texels inside the other's), the texcoord and the place of its other end alone, as the game cuts
+        // its texture there. It is drawn between where it was and here, each edge from its own, with this frame's
+        // texels, as the next picture of a sprite is (above). Mario Party 3's Ridiculous Relay draws its scenery as
+        // columns of a looping picture, each its own texture, and the column that begins the picture anew is loaded a
+        // texel wider or narrower every game frame as its width rounds, and the column it cuts at the lower screen's
+        // left, 20 pixels past the 4:3 picture and well inside the scissor, a few texels narrower as it crosses there:
+        // of another look and size than the one before it, each paired with nothing, was drawn where the game put it,
+        // and jumped ahead of its layer in the frames between, and the column beside it, whose place the one before it
+        // still held unpaired, was taken for a new one and held (n64hub/mario-party-3-recomp#467). Strips of two pair keys
+        // are not one (samePairKey): this pass doesn't compare looks, and it alone still moved a few of the strips of
+        // Mario Party 2's Grab Bag, whose backdrop the game shakes and the port keys, away from the rest.
+        auto stripSpan = [](const DrawData &data, uint32_t rawVertex, float *span) {
+            const float *tc = &data.triTcFloats[rawVertex * 2];
+            span[0] = span[2] = tc[0];
+            span[1] = span[3] = tc[1];
+            for (uint32_t v = 1; v < 6; v++) {
+                span[0] = std::min(span[0], tc[v * 2 + 0]);
+                span[1] = std::min(span[1], tc[v * 2 + 1]);
+                span[2] = std::max(span[2], tc[v * 2 + 0]);
+                span[3] = std::max(span[3], tc[v * 2 + 1]);
+            }
+        };
+
+        auto sameStrip = [&](const RectCall &cr, const RectCall &pr) {
+            const DrawCall &c = *cr.call;
+            const DrawCall &p = *pr.call;
+            if ((c.rectDsdx != p.rectDsdx) || (c.rectDtdy != p.rectDtdy) || (c.rectDsdx <= 0) || (c.rectDtdy <= 0)) {
+                return false;
+            }
+
+            for (size_t t = 0; (t < std::min(c.tileCount, p.tileCount)) && (c.tileIndex + t < curData.callTiles.size()) && (p.tileIndex + t < prevData.callTiles.size()); t++) {
+                if (!samePairKey(curData.callTiles[c.tileIndex + t], prevData.callTiles[p.tileIndex + t])) {
+                    return false;
+                }
+            }
+
+            float cs[4], ps[4];
+            stripSpan(curData, cr.rawVertex, cs);
+            stripSpan(prevData, pr.rawVertex, ps);
+            // Along it: the texcoord it begins at and its length, or, where one end's texcoord moved and the other's
+            // did not, one end cut in one frame or both: the cut one's texels inside the other's, its other end's
+            // texcoord and place.
+            auto alongIs = [&](uint32_t a, int32_t cul, int32_t clr, int32_t pul, int32_t plr) {
+                const int32_t length = clr - cul;
+                const bool loSame = (fabsf(cs[a] - ps[a]) <= 1.0f);
+                const bool hiSame = (fabsf(cs[a + 2] - ps[a + 2]) <= 1.0f);
+                if (loSame && (fabsf((cs[a + 2] - cs[a]) - (ps[a + 2] - ps[a])) <= 1.5f)) {
+                    return (abs(pul - cul) * 4) < length;
+                }
+
+                if (loSame == hiSame) {
+                    return false;
+                }
+
+                const bool curShorter = (cs[a + 2] - cs[a]) < (ps[a + 2] - ps[a]);
+                const float *cut = curShorter ? cs : ps;
+                const float *whole = curShorter ? ps : cs;
+                const bool inside = hiSame ? (cut[a] > whole[a]) : (cut[a + 2] < whole[a + 2]);
+                return inside && ((abs(hiSame ? (plr - clr) : (pul - cul)) * 4) < length);
+            };
+
+            const FixedRect &cg = c.gameRect;
+            const FixedRect &pg = p.gameRect;
+            const FixedRect &cb = c.rect, &pb = p.rect;
+            const bool column = (cg.uly == pg.uly) && (cg.lry == pg.lry) && (fabsf(cs[1] - ps[1]) <= 0.25f) && (fabsf(cs[3] - ps[3]) <= 0.25f) &&
+                alongIs(0, cb.ulx, cb.lrx, pb.ulx, pb.lrx);
+            const bool row = (cg.ulx == pg.ulx) && (cg.lrx == pg.lrx) && (fabsf(cs[0] - ps[0]) <= 0.25f) && (fabsf(cs[2] - ps[2]) <= 0.25f) &&
+                alongIs(1, cb.uly, cb.lry, pb.uly, pb.lry);
+            return column || row;
+        };
+
+        for (size_t r = 0; (r < curRects.size()) && !untextured; r++) {
+            if ((curFound[r] < prevRects.size()) || curInRow[r] || curNextPicture[r]) {
+                continue;
+            }
+
+            size_t strip = prevRects.size();
+            bool alone = true;
+            for (size_t j = 0; (j < prevRects.size()) && alone; j++) {
+                if (!prevUsed[j] && sameStrip(curRects[r], prevRects[j])) {
+                    alone = (strip == prevRects.size());
+                    strip = j;
+                }
+            }
+
+            for (size_t c = 0; (c < curRects.size()) && alone && (strip < prevRects.size()); c++) {
+                alone = (c == r) || (curFound[c] < prevRects.size()) || curNextPicture[c] || !sameStrip(curRects[c], prevRects[strip]);
+            }
+
+            if (!alone || (strip == prevRects.size())) {
+                continue;
+            }
+
+            const DrawCall &curCall = *curRects[r].call;
+            const DrawCall &prevCall = *prevRects[strip].call;
+            if (workloadMap.rectMoves.size() <= curCall.callIndex) {
+                workloadMap.rectMoves.resize(curCall.callIndex + 1, hlslpp::float4(0.0f, 0.0f, 0.0f, 0.0f));
+            }
+
+            workloadMap.rectMoves[curCall.callIndex] = hlslpp::float4(float(prevCall.rect.ulx - curCall.rect.ulx), float(prevCall.rect.uly - curCall.rect.uly),
+                float(prevCall.rect.lrx - curCall.rect.lrx), float(prevCall.rect.lry - curCall.rect.lry)) / 4.0f;
+            prevUsed[strip] = true;
             curNextPicture[r] = true;
         }
 
@@ -3109,9 +3576,9 @@ namespace RT64 {
             tileInterpolationUsed = true;
         }
 
-        // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, each rect it meets
-        // so that has a move (paired, or given one here) having moved that edge by the same amount, and itself the same
-        // amount along it, is a part of the same picture that the game redrew in its place, a hash of its own, and
+        // A textured rect left unpaired that meets a rect of its scale along the whole of an edge, the rects it meets so
+        // that have a move (paired, or given one here) having moved each edge they share with it by the same amount,
+        // is a part of the same picture that the game redrew in its place, a hash of its own, and
         // moves with the rest: left where the game put it, the frames between drew the rects it meets part of a step
         // from it, and what lies behind showed in the gap. Mario Party's Crazy Cutters shakes its four quadrants a
         // pixel or two each game frame as it reveals the cut, each quadrant ten strips 12 rows high, and the strips the
@@ -3120,7 +3587,8 @@ namespace RT64 {
         // game scales: Mario Party 3's message boxes open as strips that grow each game frame, a strip a row high
         // joining the bottom on the frame the box grows tall enough for it, and left where the game put it, that strip
         // drew a line under the box the frame between drew halfway. A rect it meets that paired and stayed counts as
-        // one that moved by nothing; amounts that differ, or none that moved, leave it where the game put it. A rect
+        // one that moved by nothing; two that moved an edge of it by amounts that differ, or none that moved, leave it
+        // where the game put it. A rect
         // given a move passes it on to an unpaired one it meets. Its edge on the scissor's stays there. Only a rect
         // whose texels go on from its own across the edge they share is met so, one of the same picture: the bottom
         // strips of Crazy Cutters' two lower quadrants, at the same rows when the quadrants shook alike, met side by
@@ -3134,6 +3602,11 @@ namespace RT64 {
 
             thread_local std::vector<bool> curFollows;
             curFollows.assign(curRects.size(), false);
+
+            // By a rect that follows, the edges (bits ulx, uly, lrx, lry) that no rect sharing them moved: they moved as
+            // the edge across from them did, a guess that gives way to an edge moved by a rect that shares it.
+            thread_local std::vector<uint8_t> curGuessed;
+            curGuessed.assign(curRects.size(), 0);
             auto hasMove = [&](size_t q) {
                 return (curFound[q] < prevRects.size()) || curFollows[q] || curNextPicture[q] || (curInRow[q] && (curRowMove[q] != 0));
             };
@@ -3160,8 +3633,24 @@ namespace RT64 {
                 return fabsf(a - b) <= 0.25f;
             };
 
+            // The texcoord a rect's texels reach at a point along it, in quarter pixels, from the span they cover across
+            // its width or height; a rect with none of either reaches its first.
+            auto tcAt = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t at) {
+                return (lr > ul) ? (tc0 + (tc1 - tc0) * float(at - ul) / float(lr - ul)) : tc0;
+            };
+
+            // Overlapping r by no more than two of its texels, so the filter has the texel past the join.
+            auto overlapsByTexels = [](float tc0, float tc1, int32_t ul, int32_t lr, int32_t overlap) {
+                return (overlap > 0) && (lr > ul) && (((tc1 - tc0) * float(overlap) / float(lr - ul)) <= 2.25f);
+            };
+
             // How q meets r, its texels going on from r's: 0 not at all, 1 below it, 2 above it, 3 to its right, 4 to
-            // its left.
+            // its left. Strips the game draws a picture in often overlap by a texel so the filter has the texel past
+            // each join, and q meets r so too when it overlaps r by up to two texels and the texcoord it has at r's
+            // edge is r's own there: Mario Party 3's Ridiculous Relay draws its scenery as columns 45 or 46 pixels
+            // wide at a zoom of 1.125, each over the one before it by 1.25 pixels, and the column the scissor cuts at
+            // the screen's right edge, its texture a texel wider or narrower every game frame as its width rounds, paired
+            // with nothing and was drawn where the next game frame had it (n64hub/mario-party-3-recomp#467).
             auto meets = [&](const RectCall &rr, const RectCall &qr) {
                 const DrawCall &r = *rr.call;
                 const DrawCall &q = *qr.call;
@@ -3169,25 +3658,55 @@ namespace RT64 {
                     return 0;
                 }
 
+                const FixedRect &rg = r.gameRect;
+                const FixedRect &qg = q.gameRect;
                 const TcSpan rt = tcSpan(rr);
                 const TcSpan qt = tcSpan(qr);
-                if ((r.gameRect.ulx == q.gameRect.ulx) && (r.gameRect.lrx == q.gameRect.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
-                    if ((abs(q.gameRect.uly - r.gameRect.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
+                if ((rg.ulx == qg.ulx) && (rg.lrx == qg.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
+                    if ((abs(qg.uly - rg.lry) <= 4) && closeTo(qt.t0, rt.t1)) {
                         return 1;
                     }
 
-                    if ((abs(q.gameRect.lry - r.gameRect.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
+                    if ((abs(qg.lry - rg.uly) <= 4) && closeTo(qt.t1, rt.t0)) {
                         return 2;
+                    }
+
+                    if (q.rectDtdy > 0) {
+                        if ((qg.uly < rg.lry) && (qg.lry > rg.lry) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry - qg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.lry), rt.t1))
+                        {
+                            return 1;
+                        }
+
+                        if ((qg.lry > rg.uly) && (qg.uly < rg.uly) && overlapsByTexels(qt.t0, qt.t1, qg.uly, qg.lry, qg.lry - rg.uly) &&
+                            closeTo(tcAt(qt.t0, qt.t1, qg.uly, qg.lry, rg.uly), rt.t0))
+                        {
+                            return 2;
+                        }
                     }
                 }
 
-                if ((r.gameRect.uly == q.gameRect.uly) && (r.gameRect.lry == q.gameRect.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
-                    if ((abs(q.gameRect.ulx - r.gameRect.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
+                if ((rg.uly == qg.uly) && (rg.lry == qg.lry) && closeTo(rt.t0, qt.t0) && closeTo(rt.t1, qt.t1)) {
+                    if ((abs(qg.ulx - rg.lrx) <= 4) && closeTo(qt.s0, rt.s1)) {
                         return 3;
                     }
 
-                    if ((abs(q.gameRect.lrx - r.gameRect.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
+                    if ((abs(qg.lrx - rg.ulx) <= 4) && closeTo(qt.s1, rt.s0)) {
                         return 4;
+                    }
+
+                    if (q.rectDsdx > 0) {
+                        if ((qg.ulx < rg.lrx) && (qg.lrx > rg.lrx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx - qg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.lrx), rt.s1))
+                        {
+                            return 3;
+                        }
+
+                        if ((qg.lrx > rg.ulx) && (qg.ulx < rg.ulx) && overlapsByTexels(qt.s0, qt.s1, qg.ulx, qg.lrx, qg.lrx - rg.ulx) &&
+                            closeTo(tcAt(qt.s0, qt.s1, qg.ulx, qg.lrx, rg.ulx), rt.s0))
+                        {
+                            return 4;
+                        }
                     }
                 }
 
@@ -3203,31 +3722,61 @@ namespace RT64 {
                         continue;
                     }
 
+                    // Each edge (ulx, uly, lrx, lry) takes its move from the rects that share it, and the rects it
+                    // meets on two sides need not have moved alike: the edge a rect meets it along moves as that rect's
+                    // does there, and its edges across that one are the rect's own (meets() wants the same columns or
+                    // rows) and move as that rect's do. A far edge no rect shares moves with the shared edge across
+                    // from it, so a rect met on one side moves whole, and that edge, a guess, counts as one where it
+                    // meets the next rect only if no rect moved it for certain. Mario Party 3's Ridiculous Relay rounds
+                    // each of its scenery columns' edges to a quarter pixel on its own, so the column before a newly
+                    // cut one moved its right edge 1.25 pixels and the column after it its left edge 1, and the one
+                    // between, held to a move all agreed on, followed neither and jumped ahead in the frames between.
                     bool agree = true;
                     size_t votes = 0;
-                    float vote[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    for (size_t q = 0; (q < curRects.size()) && agree; q++) {
+                    bool had[2][4] = {};
+                    bool alike[2][4] = { { true, true, true, true }, { true, true, true, true } };
+                    float edgeMove[2][4] = {};
+                    auto cast = [&](uint32_t across, uint32_t e, float move, size_t q, uint32_t qe) {
+                        across = ((curGuessed[q] >> qe) & 1) ? 1 : across;
+                        alike[across][e] = alike[across][e] && (!had[across][e] || (edgeMove[across][e] == move));
+                        had[across][e] = true;
+                        edgeMove[across][e] = move;
+                    };
+
+                    for (size_t q = 0; q < curRects.size(); q++) {
                         const int side = (q == r) ? 0 : meets(curRects[r], curRects[q]);
                         if ((side == 0) || !hasMove(q)) {
                             continue;
                         }
 
                         const hlslpp::float4 m = moveOfCall(*curRects[q].call);
-                        // Its edges across the one they share are the rect's own (meets() wants the same columns or
-                        // rows) and move as that rect's do; the shared edge's move moves its far edge too.
-                        float edges[4];
                         if (side <= 2) {
+                            const uint32_t shared = (side == 1) ? 3 : 1;
                             const float y = (side == 1) ? float(m.y) : float(m.w);
-                            edges[0] = float(m.x); edges[1] = y; edges[2] = float(m.z); edges[3] = y;
+                            cast(0, 0, float(m.x), q, 0);
+                            cast(0, 2, float(m.z), q, 2);
+                            cast(0, shared, y, q, 4 - shared);
+                            cast(1, 4 - shared, y, q, 4 - shared);
                         }
                         else {
+                            const uint32_t shared = (side == 3) ? 2 : 0;
                             const float x = (side == 3) ? float(m.x) : float(m.z);
-                            edges[0] = x; edges[1] = float(m.y); edges[2] = x; edges[3] = float(m.w);
+                            cast(0, 1, float(m.y), q, 1);
+                            cast(0, 3, float(m.w), q, 3);
+                            cast(0, shared, x, q, 2 - shared);
+                            cast(1, 2 - shared, x, q, 2 - shared);
                         }
 
-                        agree = (votes == 0) || ((edges[0] == vote[0]) && (edges[1] == vote[1]) && (edges[2] == vote[2]) && (edges[3] == vote[3]));
-                        std::copy(edges, edges + 4, vote);
                         votes++;
+                    }
+
+                    float vote[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    uint8_t guessed = 0;
+                    for (uint32_t e = 0; e < 4; e++) {
+                        const uint32_t from = had[0][e] ? 0 : 1;
+                        guessed |= uint8_t(from << e);
+                        agree = agree && alike[from][e];
+                        vote[e] = edgeMove[from][e];
                     }
 
                     if (!agree || (votes == 0) || ((vote[0] == 0.0f) && (vote[1] == 0.0f) && (vote[2] == 0.0f) && (vote[3] == 0.0f))) {
@@ -3244,6 +3793,7 @@ namespace RT64 {
                         (rect.ulx <= (scissor.ulx + 4)) ? 0.0f : vote[0], (rect.uly <= (scissor.uly + 4)) ? 0.0f : vote[1],
                         (rect.lrx >= (scissor.lrx - 4)) ? 0.0f : vote[2], (rect.lry >= (scissor.lry - 4)) ? 0.0f : vote[3]);
                     curFollows[r] = true;
+                    curGuessed[r] = guessed;
                     followed = true;
                 }
             }
@@ -3956,6 +4506,128 @@ namespace RT64 {
             curBegin = curEnd;
         }
 
+#if RT64_SKIP_PLACE_SWAPS
+        // Then the calls that are the only one of their kind in both frames, alike in all but how many triangles they
+        // have: a game that draws a whole map in one call adds and drops its lines as the player turns, so the call's
+        // hash changed on a third of Turok's game frames, and nothing in it was paired, on that frame or the next. Each
+        // matrix of the call is tried with the one at its place in the other's, and kept if its vertices are the same,
+        // as many that moved as one (the map's compass, turned by the CPU) or most of them the same points (the map's
+        // lines, turned by their matrix). The last are the same mesh with parts of it come or gone, which the check
+        // for another mesh below lets through (keptMeshes). A kind drawn twice in either frame is left alone, as which of
+        // the calls is which isn't known, and so is a call that draws a mesh twice: Turok 2 draws a block of its level
+        // in one, 80 matrices of a few pieces over and over, and one piece less moves every later one a place on.
+        thread_local std::vector<IndexPair> keptMeshes;
+        keptMeshes.clear();
+        {
+            struct LoneCall {
+                uint64_t kind;
+                uint32_t minWorldMatrix;
+                uint32_t maxWorldMatrix;
+            };
+
+            thread_local std::vector<LoneCall> curLoneCalls;
+            thread_local std::vector<LoneCall> prevLoneCalls;
+            auto collectLoneCalls = [&](const GameScene &scene, const std::vector<std::pair<uint64_t, GameCallMap>> &callHashMap, uint32_t firstWorkloadIndex, std::vector<LoneCall> &loneCalls) {
+                loneCalls.clear();
+                for (const std::pair<uint64_t, GameCallMap> &hashedCall : callHashMap) {
+                    const GameIndices::Projection &projIndices = scene.projections[hashedCall.second.sceneProjIndex];
+                    if (!hashedCall.second.doTransformMatching || (projIndices.workloadIndex != firstWorkloadIndex)) {
+                        continue;
+                    }
+
+                    const Workload &workload = workloadQueue.workloads[projIndices.workloadIndex];
+                    const Projection &proj = workload.fbPairs[projIndices.fbPairIndex].projections[projIndices.projectionIndex];
+                    const DrawCall &callDesc = proj.gameCalls[hashedCall.second.callIndex].callDesc;
+                    struct {
+                        interop::ColorCombiner colorCombiner;
+                        interop::OtherMode otherMode;
+                        uint32_t geometryMode;
+                        uint32_t matrixCount;
+                    } kind = { callDesc.colorCombiner, callDesc.otherMode, callDesc.geometryMode, uint32_t(callDesc.maxWorldMatrix - callDesc.minWorldMatrix) };
+                    loneCalls.push_back({ XXH3_64bits(&kind, sizeof(kind)), callDesc.minWorldMatrix, callDesc.maxWorldMatrix });
+                }
+
+                std::sort(loneCalls.begin(), loneCalls.end(), [](const LoneCall &lhs, const LoneCall &rhs) {
+                    return lhs.kind < rhs.kind;
+                });
+
+                size_t loneCount = 0;
+                for (size_t i = 0; i < loneCalls.size();) {
+                    size_t j = i + 1;
+                    while ((j < loneCalls.size()) && (loneCalls[j].kind == loneCalls[i].kind)) {
+                        j++;
+                    }
+
+                    if (j == (i + 1)) {
+                        loneCalls[loneCount++] = loneCalls[i];
+                    }
+
+                    i = j;
+                }
+
+                loneCalls.resize(loneCount);
+            };
+
+            collectLoneCalls(curScene, curCallHashMap, firstCurProjIndices.workloadIndex, curLoneCalls);
+            collectLoneCalls(prevScene, prevCallHashMap, firstPrevProjIndices.workloadIndex, prevLoneCalls);
+            const DrawData &curDrawData = firstCurWorkload.drawData;
+            const DrawData &prevDrawData = firstPrevWorkload.drawData;
+            auto isAuto = [](const DrawData &drawData, uint32_t transformIndex) {
+                return drawData.transformGroups[drawData.worldTransformGroups[transformIndex]].matrixId == G_EX_ID_AUTO;
+            };
+
+            // Whether no two matrices of the call have the same vertices.
+            thread_local std::vector<uint64_t> callMeshes;
+            auto drawsMeshesOnce = [&](const DrawData &drawData, const LoneCall &call) {
+                callMeshes.clear();
+                for (uint32_t t = call.minWorldMatrix; t <= call.maxWorldMatrix; t++) {
+                    const uint32_t vertexCount = drawData.worldTransformVertexCount(t);
+                    if (vertexCount > 0) {
+                        callMeshes.emplace_back(XXH3_64bits(&drawData.posFloats[drawData.worldTransformVertexIndices[t] * 3], vertexCount * 3 * sizeof(float)));
+                    }
+                }
+
+                std::sort(callMeshes.begin(), callMeshes.end());
+                return std::adjacent_find(callMeshes.begin(), callMeshes.end()) == callMeshes.end();
+            };
+
+            auto prevIt = prevLoneCalls.cbegin();
+            for (const LoneCall &cur : curLoneCalls) {
+                while ((prevIt != prevLoneCalls.cend()) && (prevIt->kind < cur.kind)) {
+                    prevIt++;
+                }
+
+                if ((prevIt == prevLoneCalls.cend()) || (prevIt->kind != cur.kind) || !drawsMeshesOnce(curDrawData, cur) || !drawsMeshesOnce(prevDrawData, *prevIt)) {
+                    continue;
+                }
+
+                for (uint32_t w = 0; w <= (cur.maxWorldMatrix - cur.minWorldMatrix); w++) {
+                    const uint32_t curIndex = cur.minWorldMatrix + w;
+                    const uint32_t prevIndex = prevIt->minWorldMatrix + w;
+                    const uint32_t curCount = curDrawData.worldTransformVertexCount(curIndex);
+                    const uint32_t prevCount = prevDrawData.worldTransformVertexCount(prevIndex);
+                    if ((curCount == 0) || (prevCount == 0) || !isAuto(curDrawData, curIndex) || !isAuto(prevDrawData, prevIndex)) {
+                        continue;
+                    }
+
+                    const uint32_t curVertexIndex = curDrawData.worldTransformVertexIndices[curIndex];
+                    const uint32_t prevVertexIndex = prevDrawData.worldTransformVertexIndices[prevIndex];
+                    uint32_t movedTail = 0;
+                    if ((curCount == prevCount) && (memcmp(&curDrawData.posFloats[curVertexIndex * 3], &prevDrawData.posFloats[prevVertexIndex * 3], curCount * 3 * sizeof(float)) == 0)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                    }
+                    else if (keepsMostVertices(curDrawData, curIndex, prevDrawData, prevIndex, movedTail)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                        keptMeshes.emplace_back(curIndex, prevIndex);
+                    }
+                    else if ((curCount == prevCount) && verticesMoveAsOne(curDrawData, curVertexIndex, prevDrawData, prevVertexIndex, curCount)) {
+                        transformCheckSet.emplace_back(curIndex, prevIndex);
+                    }
+                }
+            }
+        }
+#endif
+
         // Sorted and without repeats, as the sets were.
         for (std::vector<IndexPair> *checkSet : { &transformCheckSet, &tileCheckSet, &lookAtCheckSet }) {
             sortUniqueIndexPairs(*checkSet);
@@ -4027,6 +4699,16 @@ namespace RT64 {
         // showed instead of a wall. Turok puts its camera in the world matrices in places, so each moves as the camera
         // turns, and only the meshes tell one block from another. A mesh that held still or had just come and then changes,
         // and what it is drawn with, steps for a frame.
+        //
+        // For that one frame, and not for as long as it changes: a transform left unpaired is one that had just come to
+        // the next frame, which left it unpaired again, and the lines and the compass of Turok 2's map, vertices its CPU
+        // turns, moved only on the game's own frames until the player held still. So a mesh whose vertices moved as one
+        // from its candidate's (verticesMoveAsOne), and that candidate's from one of the frame before it, is the same
+        // mesh moving, and is paired. Neither may be a mesh the other frame draws too: one that moves has new vertices
+        // every frame, while Turok's crates are two models with their corners a few units apart, both in view, and each
+        // passes for the other moving whenever the two are tried.
+        //
+        // Nor is a mesh another one for a part of it that came or went (keptMeshes, above).
         if (!matchCandidates.empty()) {
             thread_local std::vector<TransformPlace> curPlaces;
             thread_local std::vector<TransformPlace> prevPlaces;
@@ -4036,11 +4718,36 @@ namespace RT64 {
             collectTransformPlaces(firstPrevWorkload, prevPlaces);
             collectTransformMeshes(firstCurWorkload, curMeshes);
             collectTransformMeshes(firstPrevWorkload, prevMeshes);
+            thread_local std::vector<uint64_t> curMeshesSorted;
+            thread_local std::vector<uint64_t> prevMeshesSorted;
+            curMeshesSorted = curMeshes;
+            prevMeshesSorted = prevMeshes;
+            std::sort(curMeshesSorted.begin(), curMeshesSorted.end());
+            std::sort(prevMeshesSorted.begin(), prevMeshesSorted.end());
+            auto meshMoves = [&](const MatchCandidate &candidate) {
+                const DrawData &curDrawData = firstCurWorkload.drawData;
+                const DrawData &prevDrawData = firstPrevWorkload.drawData;
+                const uint32_t vertexCount = curDrawData.worldTransformVertexCount(candidate.curIndex);
+                return (vertexCount > 0) && (vertexCount == prevDrawData.worldTransformVertexCount(candidate.prevIndex)) &&
+                    !std::binary_search(prevMeshesSorted.begin(), prevMeshesSorted.end(), curMeshes[candidate.curIndex]) &&
+                    !std::binary_search(curMeshesSorted.begin(), curMeshesSorted.end(), prevMeshes[candidate.prevIndex]) &&
+                    verticesMoveAsOne(curDrawData, curDrawData.worldTransformVertexIndices[candidate.curIndex], prevDrawData, prevDrawData.worldTransformVertexIndices[candidate.prevIndex], vertexCount);
+            };
+
             auto tradesPlaces = [&](const MatchCandidate &candidate) {
                 if ((firstPrevWorkloadMap != nullptr) && (candidate.curIndex < curMeshes.size()) && (candidate.prevIndex < prevMeshes.size())) {
                     const GameFrameMap::TransformMap &prevMap = firstPrevWorkloadMap->transforms[candidate.prevIndex];
-                    if ((!prevMap.mapped || prevMap.verticesStill) && (curMeshes[candidate.curIndex] != prevMeshes[candidate.prevIndex])) {
-                        return true;
+                    if ((!prevMap.mapped || prevMap.verticesStill) && (curMeshes[candidate.curIndex] != prevMeshes[candidate.prevIndex]) &&
+                        (std::find(keptMeshes.begin(), keptMeshes.end(), IndexPair(candidate.curIndex, candidate.prevIndex)) == keptMeshes.end()))
+                    {
+                        const bool moves = meshMoves(candidate);
+                        if (moves) {
+                            firstCurWorkloadMap.transforms[candidate.curIndex].verticesMoved = true;
+                        }
+
+                        if (!moves || prevMap.mapped || !prevMap.verticesMoved) {
+                            return true;
+                        }
                     }
                 }
 
@@ -4639,103 +5346,20 @@ namespace RT64 {
         // Vertices the game's CPU moves itself under a matrix it keeps (Rayman 2's menu cursor, a butterfly whose eye
         // and body it places anew every frame) moved only on the game's own frames, while what moves by its matrix
         // moved on every frame drawn. A game that says nothing of them (no matrix ID, so no vertex interpolation of its
-        // choosing) has them moved between frames too, from where the frame before drew them, when the two have as
-        // many vertices and none moved further than the largest side of the box they span: the same thing moving, not
-        // a buffer the game filled with something else. Nor when the vertices paired in order aren't each other: a
-        // buffer refilled with as many other vertices of the same model (a golf course's terrain, its chunks in another
-        // order as a flyover pans) passes that test, and the frames between would draw each vertex on its way to
-        // another's place, the model torn into loose triangles. So a sample of up to 64 of the vertices that moved is
-        // each checked against every vertex of the frame before, and one that has another of those at less than a
-        // quarter of the distance to its pair is paired with something else; 3 or more such, and one in 20 of the
-        // sample, leave the vertices to move on the game's own frames. A mesh that moves or bends keeps each vertex
-        // nearest to its own last place. Only those that moved are sampled: a model that holds still and draws its
-        // parts in another order (a Paper Mario house's walls, sorted by depth, two of them swapped from one frame to
-        // the next) moves only the vertices of the parts that swapped, which a sample of all of them mostly missed, and
-        // the frames between drew each of those walls halfway to the other's place, a wall gone and a beam across the
-        // room. A part that moves on a model that holds still (a door) may now find its new place near another
-        // vertex's last one, and then moves only on the game's own frames: never torn, at worst at the game's rate.
-        // In a block of its own after the extended GBI's interpolation and the texture coordinates', whose lines a game
-        // fork may change in its own patches.
+        // choosing) has them moved between frames too, from where the frame before drew them, when they are the same
+        // thing moving (verticesMoveAsOne). In a block of its own after the extended GBI's interpolation and the texture
+        // coordinates', whose lines a game fork may change in its own patches.
         const bool autoVertices = (curGroup.matrixId == G_EX_ID_AUTO) && (curGroup.vertexInterpolation == G_EX_COMPONENT_SKIP);
+#if RT64_SKIP_PLACE_SWAPS
+        bool moveTail = false;
+#endif
         if (autoVertices && (curVertexCount > 0) && (curVertexCount == prevVertexCount)) {
             const std::vector<float> &curPosFloats = curWorkload.drawData.posFloats;
             const std::vector<float> &prevPosFloats = prevWorkload.drawData.posFloats;
             std::vector<float> &curVelFloats = curWorkload.drawData.velFloats;
             const float *curPosFloatsRef = &curPosFloats[curVertexIndex * 3];
             const float *prevPosFloatsRef = &prevPosFloats[prevVertexIndex * 3];
-            float minPos[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-            float maxPos[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-            float maxMove = 0.0f;
-            uint32_t movedCount = 0;
-            for (uint32_t i = 0; i < curVertexCount; i++) {
-                bool moved = false;
-                for (uint32_t j = 0; j < 3; j++) {
-                    const float pos = curPosFloatsRef[i * 3 + j];
-                    minPos[j] = std::min(minPos[j], pos);
-                    maxPos[j] = std::max(maxPos[j], pos);
-                    maxMove = std::max(maxMove, fabsf(pos - prevPosFloatsRef[i * 3 + j]));
-                    moved = moved || (pos != prevPosFloatsRef[i * 3 + j]);
-                }
-
-                movedCount += moved ? 1 : 0;
-            }
-
-            const float extent = std::max(std::max(maxPos[0] - minPos[0], maxPos[1] - minPos[1]), maxPos[2] - minPos[2]);
-            auto distanceSquared = [](const float *a, const float *b) {
-                const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
-                return (x * x) + (y * y) + (z * z);
-            };
-
-            auto pairedInOrder = [&]() {
-                const uint32_t sampleStep = std::max(movedCount / 64, 1U);
-                uint32_t movedIndex = 0;
-                uint32_t sampled = 0;
-                uint32_t mispaired = 0;
-                for (uint32_t i = 0; i < curVertexCount; i++) {
-                    const float *curPos = &curPosFloatsRef[i * 3];
-                    const float *prevPos = &prevPosFloatsRef[i * 3];
-                    if ((curPos[0] == prevPos[0]) && (curPos[1] == prevPos[1]) && (curPos[2] == prevPos[2])) {
-                        continue;
-                    }
-
-                    if ((movedIndex++ % sampleStep) != 0) {
-                        continue;
-                    }
-
-                    const float limit = distanceSquared(curPos, prevPos) / 16.0f;
-                    for (uint32_t j = 0; j < prevVertexCount; j++) {
-                        if (distanceSquared(curPos, &prevPosFloatsRef[j * 3]) < limit) {
-                            mispaired++;
-                            break;
-                        }
-                    }
-
-                    sampled++;
-                }
-
-                return (mispaired < 3) || ((mispaired * 20) < sampled);
-            };
-
-            // Nor when their texture coordinates changed other than all by the same amount (a scroll): that is
-            // another picture's quad, not the same one moving. Paper Mario keeps a quad for each size of sprite
-            // raster, its texture coordinates spanning the raster, and draws a sprite's frame on the one of its size;
-            // moved from the last frame's quad, the frames between drew the new frame's picture on a quad sized
-            // between the two, the sprite stretched and squashed on every other frame drawn as it walked.
-            auto texcoordsReshaped = [&]() {
-                const float *curTcRef = &curWorkload.drawData.tcFloats[curVertexIndex * 2];
-                const float *prevTcRef = &prevWorkload.drawData.tcFloats[prevVertexIndex * 2];
-                const float du = curTcRef[0] - prevTcRef[0];
-                const float dv = curTcRef[1] - prevTcRef[1];
-                for (uint32_t i = 1; i < curVertexCount; i++) {
-                    if ((fabsf((curTcRef[i * 2 + 0] - prevTcRef[i * 2 + 0]) - du) > 1e-3f) || (fabsf((curTcRef[i * 2 + 1] - prevTcRef[i * 2 + 1]) - dv) > 1e-3f)) {
-                        return true;
-                    }
-                }
-
-                return false;
-            };
-
-            if ((maxMove > 0.0f) && (maxMove <= extent) && !texcoordsReshaped() && pairedInOrder()) {
+            if (verticesMoveAsOne(curWorkload.drawData, curVertexIndex, prevWorkload.drawData, prevVertexIndex, curVertexCount)) {
                 float *curVelFloatsRef = &curVelFloats[curVertexIndex * 3];
                 for (uint32_t i = 0; i < (curVertexCount * 3); i++) {
                     curVelFloatsRef[i] = curPosFloatsRef[i] - prevPosFloatsRef[i];
@@ -4743,7 +5367,31 @@ namespace RT64 {
 
                 modifiedBuffers.positionVelocity = true;
             }
+#if RT64_SKIP_PLACE_SWAPS
+            else {
+                moveTail = true;
+            }
+#endif
         }
+
+#if RT64_SKIP_PLACE_SWAPS
+        // One whose parts came or went keeps what it shares with the frame before's in place, and what comes after the
+        // last vertex they share is moved if it moved as one: the arrow of Turok's map, which the CPU turns against the
+        // matrix that turns the lines, would else step on the game's own frames as the lines turn on every one drawn.
+        moveTail = moveTail || (autoVertices && (curVertexCount != prevVertexCount));
+        uint32_t movedTail = 0;
+        if (moveTail && !curTransformMap.verticesStill && keepsMostVertices(curWorkload.drawData, curTransformIndex, prevWorkload.drawData, prevTransformIndex, movedTail) && (movedTail > 0)) {
+            const uint32_t curTailIndex = curVertexIndex + curVertexCount - movedTail;
+            const uint32_t prevTailIndex = prevVertexIndex + prevVertexCount - movedTail;
+            if (verticesMoveAsOne(curWorkload.drawData, curTailIndex, prevWorkload.drawData, prevTailIndex, movedTail)) {
+                for (uint32_t i = 0; i < (movedTail * 3); i++) {
+                    curWorkload.drawData.velFloats[curTailIndex * 3 + i] = curWorkload.drawData.posFloats[curTailIndex * 3 + i] - prevWorkload.drawData.posFloats[prevTailIndex * 3 + i];
+                }
+
+                modifiedBuffers.positionVelocity = true;
+            }
+        }
+#endif
     }
     
     void GameFrame::buildCallHashMap(uint32_t sceneProjIndex, const Workload &workload, const Projection &proj, std::vector<std::pair<uint64_t, GameCallMap>> &hashMap) const {
