@@ -386,8 +386,11 @@ namespace RT64 {
         // present, for two refreshes, planned on none. The plan started again at the edge it had left, was late there
         // again, and so on: Mario Party 3's hub at 60 Hz left 80 of 45 s' 2700 refreshes without a new frame in one play
         // and none in another, as the game's start fell in the refresh.
-        const bool planned = newestFrameFirst && (framesToPresent > 1) && (targetRate > 0) &&
-            (viOriginalRate > 0) && (targetRate > viOriginalRate);
+        // A display less than twice as fast as the game has one present for some game frames and two for others (a game
+        // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
+        // end the plan.
+        const bool planned = newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
+            ((framesToPresent > 1) || ((framesToPresent == 1) && (targetRate < (viOriginalRate * 2))));
         const int32_t plannedCount = framesToPresent;
         constexpr uint32_t AheadSeconds = 10;
         std::chrono::nanoseconds plannedPeriod{};
