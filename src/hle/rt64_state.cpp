@@ -3308,6 +3308,7 @@ namespace RT64 {
         workload.debuggerCamera = debuggerInspector.camera;
         workload.debuggerRenderer = debuggerInspector.renderer;
         workload.paused = paused;
+        workload.endsGameFrame = false;
 
 #   if defined(__EMSCRIPTEN__)
         // The game's list in its full sync ends as its workload is queued (SharedQueueResources::listInFullSync).

@@ -957,6 +957,37 @@ namespace RT64 {
         std::_Exit(EXIT_FAILURE);
     }
 
+    // For a recomp that puts a copy of the game's memory back, a save state or a step of a rewind, once it is there. The
+    // game draws from another moment after it, so its frame before has ended, and what the memory holds now is no write of
+    // the CPU's. droppedFramebuffers are the addresses of those whose memory may be something else where the game went back
+    // to. A recomp calls these rather than write the state's fields: where those are depends on RT64's build options,
+    // which only what links it as a CMake target is built with.
+    void Application::memoryPutBack(const std::vector<uint32_t> &droppedFramebuffers) {
+#   if RT64_GAME_FRAME_WORKLOADS
+        workloadQueue->endGameFrame();
+#   endif
+        if (!droppedFramebuffers.empty()) {
+            state->framebufferManager.performDiscards(droppedFramebuffers);
+            state->renderTargetManager.discard(droppedFramebuffers, state->workloadCounter);
+            // The render thread has its own, which are dropped here too, once it and the present thread have finished what
+            // they have. Left to the next display list's start (drawFbDiscards), they were dropped again for each frame
+            // drawn between two of the game's, with no lock against the present thread showing that list's first frame
+            // from one of them.
+            workloadQueue->waitForWorkloadId(state->workloadId);
+            presentQueue->waitForPresentId(state->presentId);
+            workloadQueue->waitForIdle();
+            presentQueue->waitForIdle();
+            sharedQueueResources->framebufferManager.performDiscards(droppedFramebuffers);
+        }
+
+        state->rdramCheckPending = false;
+    }
+
+    // The next screen update presents, whether or not the VI's registers differ from the last one's.
+    void Application::presentNextScreen() {
+        state->lastScreenVI.origin = 0;
+    }
+
     void Application::replaceLostDevice() {
 #   ifndef __EMSCRIPTEN__
         if (lostDeviceReplacedTime.has_value()) {

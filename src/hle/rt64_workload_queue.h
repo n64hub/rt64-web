@@ -72,7 +72,8 @@ namespace RT64 {
         HeldLimit,
         QueueFull,
         Paused,
-        Drawn
+        Drawn,
+        Ended
     };
 #endif
 
@@ -237,6 +238,7 @@ namespace RT64 {
 #   if RT64_GAME_FRAME_WORKLOADS
         void presentQueued(uint64_t presentWorkloadId, uint32_t fbAddress);
         bool presentWaiting() const;
+        void endGameFrame();
         uint32_t endedGameFrame(int startCursor, GameFrameEnd &end) const;
         void logGameFrame(int startCursor, uint32_t count, GameFrameEnd end) const;
         static long long logTime();

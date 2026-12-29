@@ -234,6 +234,10 @@ namespace RT64 {
         bool offscreenOnly = false;
         bool drawsShown = false;
         uint32_t shownFbAddress = 0;
+
+        // The game frame it is part of ends with it, however few workloads it has (WorkloadQueue::endGameFrame()).
+        // Written and read under the queue's cursorMutex once it is queued.
+        bool endsGameFrame = false;
         DebuggerRenderer debuggerRenderer;
         DebuggerCamera debuggerCamera;
         std::multimap<uint32_t, uint32_t> transformIdMap;
