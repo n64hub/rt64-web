@@ -175,6 +175,8 @@ namespace RT64 {
         void end();
         void replaceLostDevice();
         [[noreturn]] void endForLostDevice(const char *reason);
+        void memoryPutBack(const std::vector<uint32_t> &droppedFramebuffers);
+        void presentNextScreen();
         bool loadConfiguration();
         bool saveConfiguration();
         bool checkDirectoryCreated(const std::filesystem::path &path);

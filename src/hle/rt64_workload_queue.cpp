@@ -113,6 +113,27 @@ namespace RT64 {
         cursorCondition.notify_all();
     }
 
+    // The game frame of the workloads queued so far has ended, and the next workload starts another, whatever it draws to:
+    // for a recomp that puts a copy of the game's memory back, after which the game draws from another moment. With a
+    // rewind held a game draws one frame after each step back, and each can land in the same one of its framebuffers. Two
+    // steps' workloads then once taken for one frame, as where a step has fewer than the frame before had, made a count
+    // of workloads each frame after was held for, so every other step was drawn into the next one's frame and never shown:
+    // Mario Party's rewind showed 15 pictures a second of 30 steps. Called on the thread that queues the workloads.
+    void WorkloadQueue::endGameFrame() {
+        {
+            const std::scoped_lock lock(cursorMutex);
+            if (writeCursor != threadCursor) {
+                workloads[previousWriteCursor()].endsGameFrame = true;
+            }
+            else {
+                // It has been drawn already, and what comes next is no rest of it.
+                lastFrameCut = false;
+            }
+        }
+
+        cursorCondition.notify_all();
+    }
+
     // Whether the game waits in PresentQueue::advanceToNextPresent() for the present thread to move on, so it can queue
     // no workload until a frame ends: it is there (presentAdvancing) and the present queue is full, as it checks there.
     // A full present queue alone isn't that: the game goes on queueing workloads until its next present, and the rest of
@@ -158,6 +179,7 @@ namespace RT64 {
     //   own it took the interpolated frames' counters from the frame before with one present, and the next frame was
     //   matched against it: its levels showed no in-between frames, 60 presents a second uncapped where a slower host
     //   showed 210-350,
+    // - after a workload the recomp said is a frame's last (endGameFrame()), however few it has,
     // - where the queue is full, so the game never waits for a frame that can't end (WORKLOAD_QUEUE_SIZE),
     // - and a workload the debugger repeats while paused is a frame of its own, as every workload was before.
     // Workloads that draw nothing are part of the frame they are queued in. Called with cursorMutex held; end says why
@@ -237,6 +259,11 @@ namespace RT64 {
                 }
             }
 
+            if (workload.endsGameFrame) {
+                end = GameFrameEnd::Ended;
+                return count;
+            }
+
             waitedFor = waitedFor || (workload.workloadId <= waitedWorkloadId);
             writerWaited = writerWaited || (workload.workloadId <= writerWaitedWorkloadId);
         }
@@ -284,7 +311,7 @@ namespace RT64 {
     // it draws to a framebuffer the VI shows, and which, or is an offscreen pass, and each framebuffer it draws to as
     // address/width. Called with cursorMutex held.
     void WorkloadQueue::logGameFrame(int startCursor, uint32_t count, GameFrameEnd end) const {
-        static const char *EndNames[] = { "present", "next", "wait", "held", "full", "paused", "drawn" };
+        static const char *EndNames[] = { "present", "next", "wait", "held", "full", "paused", "drawn", "ended" };
         const long long ms = logTime();
         uint32_t drawnCount = 0;
         for (uint32_t i = 0; i < count; i++) {
