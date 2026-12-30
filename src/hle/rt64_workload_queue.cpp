@@ -354,7 +354,11 @@ namespace RT64 {
     }
 
     void WorkloadQueue::waitForIdle() {
-        std::unique_lock<std::mutex> threadLock(threadMutex);
+        idleWaiters++;
+        {
+            std::unique_lock<std::mutex> threadLock(threadMutex);
+        }
+        idleWaiters--;
     }
 
     void WorkloadQueue::waitForWorkloadId(uint64_t waitId) {
@@ -1806,12 +1810,14 @@ namespace RT64 {
                             if (targetIndex >= targetSlots) {
                                 // Wait until this workload's own frame drawn into the target has been presented, unless a newer
                                 // workload is waiting: then the rest of this one's frames are skipped, as they are after a frame.
+                                // Also when the thread that queues workloads is in waitForIdle(): it queues no present of this one
+                                // until this thread is done, so a frame no present has shown yet would never be shown.
                                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                                 while ((curFrameCounters.presented <= (targetIndex - targetSlots)) && !skipWorkloadNow) {
                                     ext.sharedResources->interpolatedCondition.wait_for(interpolatedLock, std::chrono::milliseconds(5));
                                     if (curFrameCounters.presented <= (targetIndex - targetSlots)) {
                                         interpolatedLock.unlock();
-                                        skipWorkloadNow = newerWorkloadQueued();
+                                        skipWorkloadNow = newerWorkloadQueued() || (idleWaiters > 0);
                                         interpolatedLock.lock();
                                     }
                                 }
