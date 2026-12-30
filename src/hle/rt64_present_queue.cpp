@@ -630,18 +630,9 @@ namespace RT64 {
                 frameCountersNextPresented = frameCounters.count;
             }
 #       if !defined(__EMSCRIPTEN__)
-            // A planned frame's first present waits for its refresh before it is drawn, as the rest of its presents do.
+            // The refresh a planned frame's first present waits for, once it is drawn (below).
             if (i == 0) {
                 plannedRefresh = planned ? frameRefresh : Timestamp();
-                if (planned) {
-                    PhaseTimer sleepTimer(this, PhaseSleep);
-                    Timer::preciseSleepUntil(plannedRefresh);
-
-                    // The next frame is drawn already, a whole game frame early: this one's last present is left out.
-                    if (newerFrame() == NewerDrawn) {
-                        framesAhead = viOriginalRate * AheadSeconds;
-                    }
-                }
             }
 #       endif
 
@@ -753,6 +744,22 @@ namespace RT64 {
                 notifyPresentId(present);
             }
 
+#       if !defined(__EMSCRIPTEN__)
+            // A planned frame's first present is drawn at once and waits for its refresh here, with workloadMutex let go and
+            // the workload queue told: waited for before it was drawn, up to a refresh and more went by with the mutex held.
+            // The workload thread, which draws this frame's interpolated ones and the next frame holding it, counted that
+            // wait as time its frames took to draw, and skipped interpolated ones a slower GPU had the time for.
+            if ((i == 0) && planned) {
+                PhaseTimer sleepTimer(this, PhaseSleep);
+                Timer::preciseSleepUntil(plannedRefresh);
+
+                // The next frame is drawn already, a whole game frame early: this one's last present is left out.
+                if (newerFrame() == NewerDrawn) {
+                    framesAhead = viOriginalRate * AheadSeconds;
+                }
+            }
+#       endif
+
             if (presentFrame && swapChainValid) {
                 // Wait until the approximate time the next present should be at the current intended rate.
                 if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
@@ -784,7 +791,7 @@ namespace RT64 {
                         busyLateMicro += std::max(Timer::deltaMicroseconds(presentSlot, Timer::current()), int64_t(0));
                     }
 #               else
-                    // A planned present waited for its refresh before it was drawn.
+                    // A planned present has waited for its refresh already.
                     if (plannedRefresh == Timestamp()) {
                         Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
                     }
