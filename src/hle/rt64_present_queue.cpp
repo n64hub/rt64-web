@@ -167,6 +167,7 @@ namespace RT64 {
         RenderTarget *colorTarget = nullptr;
         int32_t framesToPresent = 1;
         bool shownAgain = false;
+        RenderTarget *repeatedTarget = nullptr;
         bool lockedWorkloadMutex = false;
 #   if RT64_GAME_FRAME_WORKLOADS
         // The counters are taken under the lock the workload thread switches them under, and held until this present ends
@@ -278,6 +279,32 @@ namespace RT64 {
                     }
 
                     framesToPresent = shownAgain ? 0 : frameCounters.count;
+
+#               if RT64_GAME_FRAME_WORKLOADS
+                    // Once the game has drawn no frame for RepeatAfter, the last one shown is presented again, once, for
+                    // each present: the draw hook runs only in one, so with none a menu drawn over a game that waits (for
+                    // another player of a netplay match, say) never came on, and took no input. The same picture goes
+                    // out, not the set's first frame (InterpolatedFrameCounters::shown): the set's last target, held from
+                    // the workload thread while it is drawn, and only if no newer game frame has started on the targets.
+                    constexpr std::chrono::milliseconds RepeatAfter(100);
+                    if (shownAgain && (frameShownAt != Timestamp()) && ((Timer::current() - frameShownAt) >= RepeatAfter)) {
+                        ext.sharedResources->workloadMutex.lock();
+                        lockedWorkloadMutex = true;
+                        std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                        const auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
+                        const bool newestSet = (&frameCounters == &ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex]);
+                        if (newestSet && ((frameCounters.available == 0) || !interpolatedTargets.empty())) {
+                            framesToPresent = 1;
+                            if (frameCounters.available > 0) {
+                                repeatedTarget = interpolatedTargets[(frameCounters.available - 1) % interpolatedTargets.size()].get();
+                            }
+                        }
+                        else {
+                            ext.sharedResources->workloadMutex.unlock();
+                            lockedWorkloadMutex = false;
+                        }
+                    }
+#               endif
                 }
                 else {
                     lockedWorkloadMutex = true;
@@ -304,6 +331,10 @@ namespace RT64 {
 
                 if (!present.paused && (viHistory.top().vi != present.screenVI)) {
                     viHistory.pushVI(present.screenVI, viFb->width);
+                }
+
+                if (repeatedTarget != nullptr) {
+                    colorTarget = repeatedTarget;
                 }
 
                 // A framebuffer the game drew is laid out as the one at the VI, a framebuffer the debugger shows is shown whole.
@@ -389,7 +420,7 @@ namespace RT64 {
         // A display less than twice as fast as the game has one present for some game frames and two for others (a game
         // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
         // end the plan.
-        const bool planned = newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
+        const bool planned = !shownAgain && newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
             ((framesToPresent > 1) || ((framesToPresent == 1) && (targetRate < (viOriginalRate * 2))));
         const int32_t plannedCount = framesToPresent;
         constexpr uint32_t AheadSeconds = 10;
@@ -808,6 +839,10 @@ namespace RT64 {
                 }
 #           endif
                 presentTimestamp = Timer::current();
+                if (!shownAgain) {
+                    frameShownAt = presentTimestamp;
+                }
+
                 PhaseTimer phaseTimer(this, PhasePresent);
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
                 presentProfiler.logAndRestart();
@@ -818,7 +853,7 @@ namespace RT64 {
         countFromRefresh();
 #   endif
 
-        if (shownAgain) {
+        if (shownAgain && (framesToPresent == 0)) {
             notifyPresentId(present);
         }
 

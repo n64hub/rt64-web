@@ -61,6 +61,8 @@ namespace RT64 {
         std::unique_ptr<Inspector> inspector;
         ProfilingTimer presentProfiler = ProfilingTimer(120);
         Timestamp presentTimestamp;
+        // When a game frame was last presented for the first time, not again (threadPresent()).
+        Timestamp frameShownAt;
         VIHistory viHistory;
         bool presentWaitEnabled = false;
         uint32_t pacingMultiple = 0;
