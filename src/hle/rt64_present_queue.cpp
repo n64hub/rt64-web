@@ -164,11 +164,12 @@ namespace RT64 {
         // The rows of the shown framebuffer before the VI's origin, which the VI renderer draws as the origin's row.
         uint32_t rowsBeforeOrigin = 0;
 
+        // The target presented again while the game draws no frame, if this present does that (below).
+        RenderTarget *repeatedTarget = nullptr;
+
         RenderTarget *colorTarget = nullptr;
         int32_t framesToPresent = 1;
         bool shownAgain = false;
-        bool repeated = false;
-        RenderTarget *repeatedTarget = nullptr;
         bool lockedWorkloadMutex = false;
 #   if RT64_GAME_FRAME_WORKLOADS
         // The counters are taken under the lock the workload thread switches them under, and held until this present ends
@@ -287,29 +288,23 @@ namespace RT64 {
                     // Once the game has drawn no frame for RepeatAfter, the last one shown is presented again, once, for
                     // each present: the draw hook runs only in one, so with none a menu drawn over a game that waits (for
                     // another player of a netplay match, say) never came on, and took no input. The same picture goes
-                    // out, not the set's first frame (InterpolatedFrameCounters::shown): the set's last target, held from
-                    // the workload thread while it is drawn, and only if no newer game frame has started on the targets.
+                    // out, not the set's first frame (InterpolatedFrameCounters::shown): the set's last target. Both sets
+                    // are held until this present ends (InterpolatedFrameCounters::inUse), and the workload thread draws on
+                    // no target before it has the set it needs, so only a set it hasn't started over is presented again.
                     constexpr std::chrono::milliseconds RepeatAfter(100);
                     if (!shownAgain) {
                         frameShownAt = Timer::current();
                     }
                     else if ((frameShownAt != Timestamp()) && ((Timer::current() - frameShownAt) >= RepeatAfter)) {
-                        ext.sharedResources->workloadMutex.lock();
-                        lockedWorkloadMutex = true;
                         std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                         const auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
                         const bool newestSet = (&frameCounters == &ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex]);
-                        if (newestSet && ((frameCounters.available == 0) || !interpolatedTargets.empty())) {
-                            repeated = true;
+                        if (newestSet && frameCounters.shown && (frameCounters.available > 0) && !interpolatedTargets.empty()) {
+                            ext.sharedResources->interpolatedFrames[0].inUse = true;
+                            ext.sharedResources->interpolatedFrames[1].inUse = true;
+                            repeatedTarget = interpolatedTargets[(frameCounters.available - 1) % interpolatedTargets.size()].get();
                             shownAgain = false;
                             framesToPresent = 1;
-                            if (frameCounters.available > 0) {
-                                repeatedTarget = interpolatedTargets[(frameCounters.available - 1) % interpolatedTargets.size()].get();
-                            }
-                        }
-                        else {
-                            ext.sharedResources->workloadMutex.unlock();
-                            lockedWorkloadMutex = false;
                         }
                     }
 #               endif
@@ -427,7 +422,7 @@ namespace RT64 {
         // A display less than twice as fast as the game has one present for some game frames and two for others (a game
         // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
         // end the plan.
-        const bool planned = !repeated && newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
+        const bool planned = (repeatedTarget == nullptr) && newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
             ((framesToPresent > 1) || ((framesToPresent == 1) && (targetRate < (viOriginalRate * 2))));
         const int32_t plannedCount = framesToPresent;
         constexpr uint32_t AheadSeconds = 10;
@@ -863,7 +858,8 @@ namespace RT64 {
 #   if RT64_GAME_FRAME_WORKLOADS
         {
             std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
-            frameCounters.inUse = false;
+            ext.sharedResources->interpolatedFrames[0].inUse = false;
+            ext.sharedResources->interpolatedFrames[1].inUse = false;
         }
 
         ext.sharedResources->interpolatedCondition.notify_all();
