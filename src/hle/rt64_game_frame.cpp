@@ -2561,14 +2561,44 @@ namespace RT64 {
         // matter. The same setup's level cloud starts each puff's tile, 47 texels wide, somewhere else every game frame
         // (27 texels in, then 54) with the puff's texcoords moved alike, the same texels sampled: those puffs went
         // unpaired while the cloud slid in, the puffs stepping at the game's rate.
-        auto centreMovedLess = [](const DrawCall &a, const DrawCall &b) {
-            const int32_t side = std::max(std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly),
+        auto centreMovedLess = [](const DrawCall &a, const DrawCall &b, int32_t sides = 1) {
+            const int32_t side = sides * std::max(std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly),
                 std::max(b.gameRect.lrx - b.gameRect.ulx, b.gameRect.lry - b.gameRect.uly));
             const int32_t moveX = abs((a.gameRect.ulx + a.gameRect.lrx) - (b.gameRect.ulx + b.gameRect.lrx)) / 2;
             const int32_t moveY = abs((a.gameRect.uly + a.gameRect.lry) - (b.gameRect.uly + b.gameRect.lry)) / 2;
             const int32_t halfX = (a.scissorRect.lrx - a.scissorRect.ulx) / 2;
             const int32_t halfY = (a.scissorRect.lry - a.scissorRect.uly) / 2;
             return (moveX < side) && (moveY < side) && (moveX < halfX) && (moveY < halfY);
+        };
+
+        // Farther than that, less than four times its longer side, as onlyOneFar at one scale, but only a rect whose first
+        // tile has a pair key (LoadTile::pairKey), the port's word that it is one thing from frame to frame: without one,
+        // a sparkle the game grows and shrinks is a dozen others at another size (onlyOneFar). It is the only rect of each
+        // frame with those tiles, at any scale. Mario Party 3's Mario's Puzzle Party flies four Lakitus in, growing, each
+        // with a cloud, a box and a digit on it: the digit, 5 to 20 pixels tall, moves up to 2.3 times its height a game
+        // frame, went unpaired, and shook in its box while the rest slid (n64hub/mario-party-trinity-recomp#895).
+        auto onlyOneFarAtScale = [&](const RectCall &ra, size_t j) {
+            const DrawCall &a = *ra.call;
+            const DrawCall &b = *prevRects[j].call;
+            if ((a.tileCount == 0) || (a.tileIndex >= curData.callTiles.size()) || (curData.callTiles[a.tileIndex].loadTile.pairKey == 0) ||
+                !centreMovedLess(a, b, 4) || !sameTiles(a, b))
+            {
+                return false;
+            }
+
+            for (size_t k = 0; k < prevRects.size(); k++) {
+                if ((k != j) && sameTiles(a, *prevRects[k].call)) {
+                    return false;
+                }
+            }
+
+            for (const RectCall &c : curRects) {
+                if ((&c != &ra) && sameTiles(*c.call, b)) {
+                    return false;
+                }
+            }
+
+            return true;
         };
 
         thread_local std::vector<bool> curScaled;
@@ -2588,7 +2618,8 @@ namespace RT64 {
                 for (size_t j = 0; j < prevRects.size(); j++) {
                     const DrawCall &prevCall = *prevRects[j].call;
                     const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
-                    if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale || !centreMovedLess(curCall, prevCall) ||
+                    if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale ||
+                        (!centreMovedLess(curCall, prevCall) && !onlyOneFarAtScale(curRects[r], j)) ||
                         !sameTilesIn(curCall, curData, prevCall, prevData, fromTileStart) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
                     {
                         continue;
