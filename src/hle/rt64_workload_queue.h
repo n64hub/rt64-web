@@ -197,13 +197,13 @@ namespace RT64 {
         bool idleActive = false;
         std::mutex idleMutex;
         std::condition_variable idleCondition;
-        std::mutex workerMutex;
-        std::mutex threadMutex;
 
         // How many threads are in waitForIdle(). One may be the only thread that queues workloads and presents, so nothing
         // in the workload it waits for may itself wait for another to be queued or presented (renderThreadLoop()).
         std::atomic<uint32_t> idleWaiters = 0;
 
+        std::mutex workerMutex;
+        std::mutex threadMutex;
         std::atomic<bool> threadsRunning = false;
         std::atomic<bool> rtEnabled = false;
         std::atomic<bool> ubershadersOnly = false;

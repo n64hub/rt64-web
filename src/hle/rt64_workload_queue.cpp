@@ -354,11 +354,14 @@ namespace RT64 {
     }
 
     void WorkloadQueue::waitForIdle() {
-        idleWaiters++;
-        {
-            std::unique_lock<std::mutex> threadLock(threadMutex);
-        }
-        idleWaiters--;
+        // Counted until the lock is let go of again.
+        struct IdleWaiter {
+            std::atomic<uint32_t> &count;
+            IdleWaiter(std::atomic<uint32_t> &count) : count(count) { count++; }
+            ~IdleWaiter() { count--; }
+        } idleWaiter(idleWaiters);
+
+        std::unique_lock<std::mutex> threadLock(threadMutex);
     }
 
     void WorkloadQueue::waitForWorkloadId(uint64_t waitId) {
