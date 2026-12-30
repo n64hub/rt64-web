@@ -167,6 +167,7 @@ namespace RT64 {
         RenderTarget *colorTarget = nullptr;
         int32_t framesToPresent = 1;
         bool shownAgain = false;
+        bool repeated = false;
         RenderTarget *repeatedTarget = nullptr;
         bool lockedWorkloadMutex = false;
 #   if RT64_GAME_FRAME_WORKLOADS
@@ -289,13 +290,18 @@ namespace RT64 {
                     // out, not the set's first frame (InterpolatedFrameCounters::shown): the set's last target, held from
                     // the workload thread while it is drawn, and only if no newer game frame has started on the targets.
                     constexpr std::chrono::milliseconds RepeatAfter(100);
-                    if (shownAgain && (frameShownAt != Timestamp()) && ((Timer::current() - frameShownAt) >= RepeatAfter)) {
+                    if (!shownAgain) {
+                        frameShownAt = Timer::current();
+                    }
+                    else if ((frameShownAt != Timestamp()) && ((Timer::current() - frameShownAt) >= RepeatAfter)) {
                         ext.sharedResources->workloadMutex.lock();
                         lockedWorkloadMutex = true;
                         std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
                         const auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
                         const bool newestSet = (&frameCounters == &ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex]);
                         if (newestSet && ((frameCounters.available == 0) || !interpolatedTargets.empty())) {
+                            repeated = true;
+                            shownAgain = false;
                             framesToPresent = 1;
                             if (frameCounters.available > 0) {
                                 repeatedTarget = interpolatedTargets[(frameCounters.available - 1) % interpolatedTargets.size()].get();
@@ -421,7 +427,7 @@ namespace RT64 {
         // A display less than twice as fast as the game has one present for some game frames and two for others (a game
         // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
         // end the plan.
-        const bool planned = !shownAgain && newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
+        const bool planned = !repeated && newestFrameFirst && (targetRate > 0) && (viOriginalRate > 0) && (targetRate > viOriginalRate) &&
             ((framesToPresent > 1) || ((framesToPresent == 1) && (targetRate < (viOriginalRate * 2))));
         const int32_t plannedCount = framesToPresent;
         constexpr uint32_t AheadSeconds = 10;
@@ -840,10 +846,6 @@ namespace RT64 {
                 }
 #           endif
                 presentTimestamp = Timer::current();
-                if (!shownAgain) {
-                    frameShownAt = presentTimestamp;
-                }
-
                 PhaseTimer phaseTimer(this, PhasePresent);
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
                 presentProfiler.logAndRestart();
@@ -854,7 +856,7 @@ namespace RT64 {
         countFromRefresh();
 #   endif
 
-        if (shownAgain && (framesToPresent == 0)) {
+        if (shownAgain) {
             notifyPresentId(present);
         }
 
