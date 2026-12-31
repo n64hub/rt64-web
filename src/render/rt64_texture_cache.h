@@ -120,6 +120,8 @@ namespace RT64 {
 
     struct TextureMap {
         std::unordered_map<uint64_t, uint32_t> hashMap;
+        // The entry of hashMap that use() found last. An entry stays where it is until evict() erases it.
+        const std::pair<const uint64_t, uint32_t> *lastUse = nullptr;
         std::vector<Texture *> textures;
         std::vector<interop::float3> cachedTextureDimensions;
         std::vector<Texture *> textureReplacements;

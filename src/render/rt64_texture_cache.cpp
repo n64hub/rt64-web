@@ -293,21 +293,19 @@ namespace RT64 {
         hasMipmaps = false;
         shiftedByHalf = false;
 
-        // Find the matching texture index in the hash map. A run of draws with the same texture doesn't have to: its last use
-        // left it at the front of the access list.
-        if (!accessList.empty() && (hashes[accessList.front().first] == hash)) {
-            textureIndex = accessList.front().first;
-        }
-        else {
-            const auto it = hashMap.find(hash);
-            if (it == hashMap.end()) {
-                textureIndex = 0;
-                return false;
-            }
-
-            textureIndex = it->second;
+        // Find the matching texture index in the hash map, once for a run of draws with the same texture.
+        if ((lastUse == nullptr) || (lastUse->first != hash)) {
+            const auto found = hashMap.find(hash);
+            lastUse = (found != hashMap.end()) ? &*found : nullptr;
         }
 
+        const auto *it = lastUse;
+        if (it == nullptr) {
+            textureIndex = 0;
+            return false;
+        }
+
+        textureIndex = it->second;
         textureReplaced = replacementMapEnabled && (textureReplacements[textureIndex] != nullptr);
 
         if (textureReplaced) {
@@ -332,6 +330,7 @@ namespace RT64 {
 
     bool TextureMap::evict(uint64_t submissionFrame, std::vector<uint64_t> &evictedHashes) {
         evictedHashes.clear();
+        lastUse = nullptr;
 
         auto it = accessList.rbegin();
         while (it != accessList.rend()) {
