@@ -265,15 +265,6 @@ namespace RT64 {
     void FramebufferRenderer::createGPUTiles(const DrawCallTile *callTiles, uint32_t callTileCount, interop::GPUTile *dstGPUTiles, const FramebufferManager *fbManager, 
         TextureCache *textureCache, uint64_t submissionFrame)
     {
-        // The last lookup in the texture cache. A run of tiles with the same texture only looks it up once.
-        uint64_t lookupHash = 0;
-        bool lookupFound = false;
-        uint32_t textureIndex = 0;
-        interop::float2 textureScale;
-        interop::float3 textureDimensions;
-        bool textureReplaced = false;
-        bool hasMipmaps = false;
-        bool shiftedByHalf = false;
         for (uint32_t i = 0; i < callTileCount; i++) {
             const DrawCallTile &callTile = callTiles[i];
             if (!callTile.valid) {
@@ -302,21 +293,18 @@ namespace RT64 {
             }
             else {
                 // Retrieve the texture from the cache or use a blank texture if not found.
-                if (!lookupFound || (lookupHash != callTile.tmemHashOrID)) {
-                    textureDimensions = gpuTile.textureDimensions;
-                    textureReplaced = false;
-                    lookupHash = callTile.tmemHashOrID;
-                    lookupFound = textureCache->useTexture(lookupHash, submissionFrame, textureIndex, textureScale, textureDimensions, textureReplaced, hasMipmaps, shiftedByHalf);
-                }
+                uint32_t textureIndex = 0;
+                bool textureReplaced = false;
+                bool hasMipmaps = false;
+                bool shiftedByHalf = false;
+                textureCache->useTexture(callTile.tmemHashOrID, submissionFrame, textureIndex, gpuTile.tcScale, gpuTile.textureDimensions, textureReplaced, hasMipmaps, shiftedByHalf);
 
                 // Describe the GPU tile for a regular texture.
-                gpuTile.tcScale = textureScale;
                 gpuTile.ulScale.x = gpuTile.tcScale.x;
                 gpuTile.ulScale.y = gpuTile.tcScale.y;
                 gpuTile.texelShift = { 0, 0 };
                 gpuTile.texelMask = { UINT_MAX, UINT_MAX };
                 gpuTile.textureIndex = textureIndex;
-                gpuTile.textureDimensions = textureDimensions;
                 gpuTile.flags.alphaIsCvg = false;
                 gpuTile.flags.highRes = textureReplaced;
                 gpuTile.flags.fromCopy = false;
