@@ -819,6 +819,31 @@ namespace RT64 {
                     }
 #               endif
 
+#               if RT64_INTERPOLATE_SCISSORS
+                    // And so does a call under a scissor that slid (scissorMoves), down to where the frame before had it.
+                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped && !fbPair.viewportRect.isNull()) {
+                        const std::vector<std::array<int32_t, 4>> &scissorMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].scissorMoves;
+                        for (uint32_t p = 0; (p < fbPair.projectionCount) && !scissorMoves.empty(); p++) {
+                            const Projection &proj = fbPair.projections[p];
+                            if (!proj.usesViewport()) {
+                                continue;
+                            }
+
+                            const interop::RSPViewport &rspViewport = workload.drawData.rspViewports[proj.transformsIndex];
+                            const int32_t viewBottom = rspViewport.rect(&workload.drawData.viewportClipRatios[proj.transformsIndex * 4]).bottom(true);
+                            for (uint32_t d = 0; d < proj.gameCallCount; d++) {
+                                const DrawCall &call = proj.gameCalls[d].callDesc;
+                                if ((call.callIndex >= scissorMoves.size()) || (scissorMoves[call.callIndex][3] <= 0)) {
+                                    continue;
+                                }
+
+                                const FixedRect scissorBefore(0, 0, 0, call.scissorRect.lry + scissorMoves[call.callIndex][3]);
+                                nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, std::min(scissorBefore.bottom(true), viewBottom))));
+                            }
+                        }
+                    }
+#               endif
+
                     // When the target is much bigger than the reference height, we reduce the resolution scaling (but clamped to 1.0).
                     const uint32_t heightThreshold = (workload.viFbSize[1] > 0) ? ((workload.viFbSize[1] * 3) / 2) : 360;
                     uint32_t downsampleMultiplier = workloadConfig.downsampleMultiplier;
@@ -1051,6 +1076,7 @@ namespace RT64 {
                     drawParams.maxGameCall = std::min(gameCallCountMax - gameCallCursor, fbPair.gameCallCount);
                     if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
                         drawParams.rectMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
+                        drawParams.scissorMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].scissorMoves;
                         drawParams.curFrameWeight = curFrameWeight;
                     }
                     framebufferRenderer->addFramebuffer(drawParams);
@@ -1731,6 +1757,13 @@ namespace RT64 {
                 curFrameCounters.interpolationAddress = interpolationTargetKey.address;
 #           if RT64_GAME_FRAME_WORKLOADS
                 curInterpolatedLock.unlock();
+
+                // How many frames the game frame is drawn in, and what decides it: the rate the VIs time the game at (0 where
+                // they tell none), whether a framebuffer it draws can be interpolated, and whether it was left unfinished.
+                if (frameLog) {
+                    fprintf(stderr, "FR t=%lld wl=%llu frames=%u rate=%u target=%08X unfinished=%d\n", logTime(), (unsigned long long)(lastWorkload.workloadId),
+                        displayFrames, lastWorkload.viOriginalRate, interpolationTargetKey.address, frameUnfinished ? 1 : 0);
+                }
 #           endif
 
                 // Create as many render targets as required to store the interpolated targets.

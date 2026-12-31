@@ -3939,6 +3939,153 @@ namespace RT64 {
     }
 #endif
 
+#if RT64_INTERPOLATE_SCISSORS
+    // A view the game slides or opens by its scissor alone (its camera's viewport staying put) has the edge between it and
+    // its neighbour step once a game frame, while the world in it moves on every frame: only matrices, tiles and rects had
+    // a place between two game frames. Mario Party 1's Bowl Over opens with one view that splits in two as the line between
+    // them comes down from the top of the screen, 2 pixels of 240 a tick: at 120 Hz it held for four frames and jumped a
+    // hundredth of the screen's height.
+    // The scissors a scene draws under are listed in the order it first draws under each, for this frame and the one
+    // before. Those in both hold still, and where as many are left of each, they pair in order. A view whose viewport
+    // changed is drawn at its new one in the frames between (viewports aren't interpolated), so its scissor is left where
+    // the game put it, and so is one with an edge that moved more than ScissorSlide: a screen that splits or joins at once,
+    // or a cut to another layout, which has nothing between.
+    static void matchSceneScissors(WorkloadQueue &workloadQueue, const GameScene &curScene, const GameScene &prevScene, GameFrameMap &frameMap) {
+        const int32_t ScissorSlide = 16 * 4;
+        struct SceneScissor {
+            const DrawCall *call;
+            const DrawData *drawData;
+            uint32_t transformsIndex;
+            uint32_t workloadIndex;
+        };
+
+        auto sameScissor = [](const DrawCall &a, const DrawCall &b) {
+            return (a.scissorRect.ulx == b.scissorRect.ulx) && (a.scissorRect.uly == b.scissorRect.uly) && (a.scissorRect.lrx == b.scissorRect.lrx) &&
+                (a.scissorRect.lry == b.scissorRect.lry) && (a.scissorLeftOrigin == b.scissorLeftOrigin) && (a.scissorRightOrigin == b.scissorRightOrigin);
+        };
+
+        auto collect = [&](const GameScene &scene, std::vector<SceneScissor> &scissors) {
+            scissors.clear();
+            for (const GameIndices::Projection &indices : scene.projections) {
+                const Workload &workload = workloadQueue.workloads[indices.workloadIndex];
+                const Projection &proj = workload.fbPairs[indices.fbPairIndex].projections[indices.projectionIndex];
+                for (uint32_t c = 0; c < proj.gameCallCount; c++) {
+                    const DrawCall &call = proj.gameCalls[c].callDesc;
+                    if (call.scissorRect.isEmpty()) {
+                        continue;
+                    }
+
+                    const bool listed = std::any_of(scissors.begin(), scissors.end(), [&](const SceneScissor &scissor) {
+                        return (scissor.workloadIndex == indices.workloadIndex) && sameScissor(*scissor.call, call);
+                    });
+
+                    if (!listed) {
+                        scissors.emplace_back(SceneScissor{ &call, &workload.drawData, proj.transformsIndex, indices.workloadIndex });
+                    }
+                }
+            }
+        };
+
+        thread_local std::vector<SceneScissor> curScissors;
+        thread_local std::vector<SceneScissor> prevScissors;
+        thread_local std::vector<SceneScissor> curLeft;
+        thread_local std::vector<SceneScissor> prevLeft;
+        collect(curScene, curScissors);
+        collect(prevScene, prevScissors);
+
+        auto addMove = [&](const SceneScissor &scissor, const std::array<int32_t, 4> &move) {
+            GameFrameMap::WorkloadMap &workloadMap = frameMap.workloads[scissor.workloadIndex];
+            GameFrameMap::WorkloadMap::ScissorMove scissorMove;
+            scissorMove.rect = scissor.call->scissorRect;
+            scissorMove.leftOrigin = scissor.call->scissorLeftOrigin;
+            scissorMove.rightOrigin = scissor.call->scissorRightOrigin;
+            scissorMove.move = move;
+            workloadMap.scenesScissors.emplace_back(scissorMove);
+        };
+
+        curLeft.clear();
+        prevLeft.clear();
+        for (const SceneScissor &cur : curScissors) {
+            if (std::any_of(prevScissors.begin(), prevScissors.end(), [&](const SceneScissor &prev) { return sameScissor(*prev.call, *cur.call); })) {
+                addMove(cur, {});
+            }
+            else {
+                curLeft.emplace_back(cur);
+            }
+        }
+
+        for (const SceneScissor &prev : prevScissors) {
+            if (std::none_of(curScissors.begin(), curScissors.end(), [&](const SceneScissor &cur) { return sameScissor(*prev.call, *cur.call); })) {
+                prevLeft.emplace_back(prev);
+            }
+        }
+
+        const bool pairs = (curLeft.size() == prevLeft.size());
+        for (size_t i = 0; i < curLeft.size(); i++) {
+            std::array<int32_t, 4> move = {};
+            if (pairs) {
+                const SceneScissor &cur = curLeft[i];
+                const SceneScissor &prev = prevLeft[i];
+                const interop::RSPViewport &curViewport = cur.drawData->rspViewports[cur.transformsIndex];
+                const interop::RSPViewport &prevViewport = prev.drawData->rspViewports[prev.transformsIndex];
+                const FixedRect curView = curViewport.rect(&cur.drawData->viewportClipRatios[cur.transformsIndex * 4]);
+                const FixedRect prevView = prevViewport.rect(&prev.drawData->viewportClipRatios[prev.transformsIndex * 4]);
+                const bool sameView = (curView.ulx == prevView.ulx) && (curView.uly == prevView.uly) && (curView.lrx == prevView.lrx) && (curView.lry == prevView.lry) &&
+                    (cur.drawData->viewportOrigins[cur.transformsIndex] == prev.drawData->viewportOrigins[prev.transformsIndex]);
+                const bool sameOrigins = (cur.call->scissorLeftOrigin == prev.call->scissorLeftOrigin) && (cur.call->scissorRightOrigin == prev.call->scissorRightOrigin);
+                const FixedRect &c = cur.call->scissorRect;
+                const FixedRect &p = prev.call->scissorRect;
+                const std::array<int32_t, 4> edges = { p.ulx - c.ulx, p.uly - c.uly, p.lrx - c.lrx, p.lry - c.lry };
+                const bool slid = std::all_of(edges.begin(), edges.end(), [&](int32_t edge) { return abs(edge) <= ScissorSlide; });
+                if (sameView && sameOrigins && slid) {
+                    move = edges;
+                }
+            }
+
+            addMove(curLeft[i], move);
+        }
+    }
+
+    // Every call under a scissor that slid takes its move, whatever draws it (a HUD's rects in a view, the fill that clears
+    // it), but for a scissor that one of the workload's scenes had slide otherwise than another.
+    static void matchScissorMoves(const Workload &workload, GameFrameMap::WorkloadMap &workloadMap) {
+        const std::array<int32_t, 4> still = {};
+        if (std::none_of(workloadMap.scenesScissors.begin(), workloadMap.scenesScissors.end(), [&](const auto &scissor) { return scissor.move != still; })) {
+            return;
+        }
+
+        for (uint32_t f = 0; f < workload.fbPairCount; f++) {
+            const FramebufferPair &fbPair = workload.fbPairs[f];
+            for (uint32_t p = 0; p < fbPair.projectionCount; p++) {
+                const Projection &proj = fbPair.projections[p];
+                for (uint32_t c = 0; c < proj.gameCallCount; c++) {
+                    const DrawCall &call = proj.gameCalls[c].callDesc;
+                    const std::array<int32_t, 4> *move = nullptr;
+                    bool agreed = true;
+                    for (const GameFrameMap::WorkloadMap::ScissorMove &scissor : workloadMap.scenesScissors) {
+                        if ((scissor.rect.ulx == call.scissorRect.ulx) && (scissor.rect.uly == call.scissorRect.uly) && (scissor.rect.lrx == call.scissorRect.lrx) &&
+                            (scissor.rect.lry == call.scissorRect.lry) && (scissor.leftOrigin == call.scissorLeftOrigin) && (scissor.rightOrigin == call.scissorRightOrigin))
+                        {
+                            agreed = agreed && ((move == nullptr) || (*move == scissor.move));
+                            move = &scissor.move;
+                        }
+                    }
+
+                    if ((move == nullptr) || !agreed || (*move == still)) {
+                        continue;
+                    }
+
+                    if (workloadMap.scissorMoves.size() <= call.callIndex) {
+                        workloadMap.scissorMoves.resize(call.callIndex + 1, still);
+                    }
+
+                    workloadMap.scissorMoves[call.callIndex] = *move;
+                }
+            }
+        }
+    }
+#endif
+
     void GameFrame::match(RenderWorker *worker, WorkloadQueue &workloadQueue, const GameFrame &prevFrame, BufferUploader *velocityUploader, bool &velocityUploaderUsed, bool &tileInterpolationUsed, bool &lookAtInterpolationUsed) {
         tileInterpolationUsed = false;
         lookAtInterpolationUsed = false;
@@ -3988,6 +4135,8 @@ namespace RT64 {
             workloadMap.callsJudged = 0;
             workloadMap.callsCut = 0;
             workloadMap.cameraCut = false;
+            workloadMap.scenesScissors.clear();
+            workloadMap.scissorMoves.clear();
 
             Workload &curWorkload = workloadQueue.workloads[curWorkloadIndex];
             const Workload &prevWorkload = workloadQueue.workloads[workloadMap.prevWorkloadIndex];
@@ -4168,6 +4317,38 @@ namespace RT64 {
         for (const std::pair<uint32_t, uint32_t> &drawnPair : drawnPairs) {
             GameFrameMap::WorkloadMap &workloadMap = frameMap.workloads[drawnPair.first];
             workloadMap.cameraCut = (workloadMap.callsCut * 2) > workloadMap.callsJudged;
+        }
+#endif
+
+#if RT64_INTERPOLATE_SCISSORS
+        // By the scene of the frame before that a scene's camera was paired with. A scene whose camera cut
+        // (RT64_SKIP_CAMERA_CUTS), or that the game asks not to interpolate, was paired with none.
+        auto matchScissors = [&](const std::vector<GameScene> &curScenes, const std::vector<GameScene> &prevScenes) {
+            auto firstTransformsIndex = [&](const GameScene &scene) {
+                const GameIndices::Projection &firstProj = scene.projections[0];
+                return workloadQueue.workloads[firstProj.workloadIndex].fbPairs[firstProj.fbPairIndex].projections[firstProj.projectionIndex].transformsIndex;
+            };
+
+            for (const GameScene &curScene : curScenes) {
+                const GameFrameMap::WorkloadMap &workloadMap = frameMap.workloads[curScene.projections[0].workloadIndex];
+                if (!workloadMap.mapped || !workloadMap.viewProjections[firstTransformsIndex(curScene)].mapped) {
+                    continue;
+                }
+
+                const uint32_t prevTransformIndex = workloadMap.viewProjections[firstTransformsIndex(curScene)].prevTransformIndex;
+                for (const GameScene &prevScene : prevScenes) {
+                    if ((prevScene.projections[0].workloadIndex == workloadMap.prevWorkloadIndex) && (firstTransformsIndex(prevScene) == prevTransformIndex)) {
+                        matchSceneScissors(workloadQueue, curScene, prevScene, frameMap);
+                        break;
+                    }
+                }
+            }
+        };
+
+        matchScissors(perspectiveScenes, prevFrame.perspectiveScenes);
+        matchScissors(orthographicScenes, prevFrame.orthographicScenes);
+        for (const std::pair<uint32_t, uint32_t> &drawnPair : drawnPairs) {
+            matchScissorMoves(workloadQueue.workloads[drawnPair.first], frameMap.workloads[drawnPair.first]);
         }
 #endif
 
