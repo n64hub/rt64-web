@@ -167,6 +167,36 @@ namespace RT64 {
         };
     }
 
+#if RT64_INTERPOLATE_SCISSORS
+    // Slides the edges of a rect in the target's pixels to where they are in a frame drawn between the game frame before,
+    // which had them at prev, and this one, which has them at cur. Edges that moved by the same stay as far apart.
+    static void slideRect(RenderRect &rect, const RenderRect &prev, const RenderRect &cur, float curWeight) {
+        auto slide = [&](int32_t prevEdge, int32_t curEdge) {
+            return int32_t(std::lround(float(prevEdge - curEdge) * (1.0f - curWeight)));
+        };
+
+        rect.left += slide(prev.left, cur.left);
+        rect.top += slide(prev.top, cur.top);
+        rect.right += slide(prev.right, cur.right);
+        rect.bottom += slide(prev.bottom, cur.bottom);
+    }
+
+    // Slides the scissor a call is drawn under, already converted to the target's pixels, by the call's move.
+    static void slideScissor(RenderRect &rect, const FramebufferRenderer::DrawParams &p, const DrawCall &callDesc, float invRatioScale, float extOriginPercentage, int32_t horizontalMisalignment) {
+        if ((p.scissorMoves == nullptr) || (callDesc.callIndex >= p.scissorMoves->size())) {
+            return;
+        }
+
+        const std::array<int32_t, 4> &move = (*p.scissorMoves)[callDesc.callIndex];
+        const FixedRect &scissor = callDesc.scissorRect;
+        const FixedRect prevScissor(scissor.ulx + move[0], scissor.uly + move[1], scissor.lrx + move[2], scissor.lry + move[3]);
+        slideRect(rect,
+            convertFixedRect(prevScissor, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, horizontalMisalignment, callDesc.scissorLeftOrigin, callDesc.scissorRightOrigin),
+            convertFixedRect(scissor, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, horizontalMisalignment, callDesc.scissorLeftOrigin, callDesc.scissorRightOrigin),
+            p.curFrameWeight);
+    }
+#endif
+
     // RasterScene
 
     RasterScene::RasterScene() { }
@@ -2252,9 +2282,18 @@ namespace RT64 {
 
                         bool usesViewport = (proj.type == Projection::Type::Perspective) || (proj.type == Projection::Type::Orthographic);
                         if (usesViewport) {
+#                       if RT64_INTERPOLATE_SCISSORS
+                            slideScissor(triangles.scissor, p, call.callDesc, invRatioScale, extOriginPercentage, int32_t(horizontalMisalignment));
+#                       endif
                             triangles.scissor = viewportScissorIntersection(viewportClip, triangles.scissor);
                         }
                         
+#                   if RT64_INTERPOLATE_SCISSORS
+                        if (!usesViewport) {
+                            slideScissor(triangles.scissor, p, call.callDesc, invRatioScale, extOriginPercentage, int32_t(horizontalMisalignment));
+                        }
+#                   endif
+
                         // RT64_FRAME_DUMP's draws.bin: where the call drew, placed as it is drawn.
                         FrameDump *frameDump = FrameDump::get();
                         if ((frameDump != nullptr) && (instanceDrawCall.type != InstanceDrawCall::Type::Unknown)) {
@@ -2272,6 +2311,28 @@ namespace RT64 {
                         }
                     }
                 }
+
+#           if RT64_INTERPOLATE_SCISSORS
+                // A fill isn't cut by its scissor here, so each edge of it on (or a pixel from) one that slid moves with it.
+                if ((instanceDrawCall.type == InstanceDrawCall::Type::FillRect) && (p.scissorMoves != nullptr) && (call.callDesc.callIndex < p.scissorMoves->size())) {
+                    const std::array<int32_t, 4> &move = (*p.scissorMoves)[call.callDesc.callIndex];
+                    const FixedRect &scissor = call.callDesc.scissorRect;
+                    const FixedRect &rect = call.callDesc.rect;
+                    FixedRect prevRect = rect;
+                    prevRect.ulx += (abs(rect.ulx - scissor.ulx) <= 4) ? move[0] : 0;
+                    prevRect.uly += (abs(rect.uly - scissor.uly) <= 4) ? move[1] : 0;
+                    prevRect.lrx += (abs(rect.lrx - scissor.lrx) <= 4) ? move[2] : 0;
+                    prevRect.lry += (abs(rect.lry - scissor.lry) <= 4) ? move[3] : 0;
+
+                    // At the ratio the fill was placed at above.
+                    const bool acrossPair = (rect.ulx <= fbPair.scissorRect.ulx) && (rect.lrx >= fbPair.scissorRect.lrx);
+                    const float invRatioScale = acrossPair ? 1.0f : (1.0f / aspectRatioScale);
+                    slideRect(instanceDrawCall.clearRect.rect,
+                        convertFixedRect(prevRect, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, 0, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin),
+                        convertFixedRect(rect, p.resolutionScale, p.fbWidth, invRatioScale, extOriginPercentage, 0, call.callDesc.rectLeftOrigin, call.callDesc.rectRightOrigin),
+                        p.curFrameWeight);
+                }
+#           endif
 
                 // Determine to use the draw call either in the RT scene or the raster scene.
                 const uint32_t instanceIndex = static_cast<uint32_t>(instanceDrawCallVector.size());

@@ -173,6 +173,7 @@ namespace RT64 {
             RenderFramebufferStorage *fbStorage;
             const Workload *curWorkload;
             const std::vector<hlslpp::float4> *rectMoves = nullptr; // RT64_INTERPOLATE_RECT_SCROLLS (GameFrameMap::WorkloadMap).
+            const std::vector<std::array<int32_t, 4>> *scissorMoves = nullptr; // RT64_INTERPOLATE_SCISSORS (GameFrameMap::WorkloadMap).
             float curFrameWeight = 1.0f;
             uint32_t fbPairIndex;
             uint32_t fbWidth;

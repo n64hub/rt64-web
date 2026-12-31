@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+
 #include "preset/rt64_preset_scene.h"
 #include "render/rt64_buffer_uploader.h"
 
@@ -113,6 +115,19 @@ namespace RT64 {
             // frame before drew them, in pixels, its upper left's in xy and its lower right's in zw, for one that moved
             // and kept its textures; empty past the last that moved.
             std::vector<hlslpp::float4> rectMoves;
+
+            // RT64_INTERPOLATE_SCISSORS: the scissors the workload's paired scenes draw under, each with how far from where
+            // this frame has its edges the frame before had them, in a scissor's quarter pixels (left, top, right, bottom),
+            // and by a call's index, that move for a call under one that slid; empty past the last such call.
+            struct ScissorMove {
+                FixedRect rect;
+                uint16_t leftOrigin = 0;
+                uint16_t rightOrigin = 0;
+                std::array<int32_t, 4> move = {};
+            };
+
+            std::vector<ScissorMove> scenesScissors;
+            std::vector<std::array<int32_t, 4>> scissorMoves;
 
             // RT64_SKIP_CAMERA_CUTS: the calls of the workload's scenes whose camera was judged for a cut (isCameraCut())
             // and of those whose camera cut, and whether the workload cut to another shot, the scenes that cut drawing
