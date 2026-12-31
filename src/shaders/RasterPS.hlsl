@@ -9,11 +9,21 @@
 
 #include "Depth.hlsli"
 #include "FbRendererCommon.hlsli"
+#include "FlatDrawParamsPacking.hlsli"
 #include "Library.hlsli"
 #include "Random.hlsli"
 #include "TextureSampler.hlsli"
 
 [[vk::push_constant]] ConstantBuffer<RasterParams> gConstants : register(b0, space0);
+
+// The draw's render indices. With RT64_FLAT_DRAW_PARAMS the vertex shader read them, and the draw's tiles, and hands them
+// over as flat varyings (FlatDrawParams.hlsli), which each entry point and RasterPS set drawRenderIndices from.
+#ifdef FLAT_DRAW_PARAMS
+static RenderIndices drawRenderIndices;
+#   define DRAW_RENDER_INDICES drawRenderIndices
+#else
+#   define DRAW_RENDER_INDICES instanceRenderIndices[RENDER_INDEX]
+#endif
 
 #if defined(MULTISAMPLING)
 Texture2DMS<float> gBackgroundDepth : register(t2, space3);
@@ -95,7 +105,7 @@ float4 sampleDrawTile(uint t, OtherMode otherMode, RenderFlags flags, int tileIn
     const bool oneCycleHardwareBug = (otherMode.cycleType() == G_CYC_1CYCLE);
     const bool firstTile = (t == 0) || oneCycleHardwareBug;
     const uint tileIndex = firstTile ? tileIndex0 : tileIndex1;
-    const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex;
+    const uint globalTileIndex = DRAW_RENDER_INDICES.rdpTileIndex + tileIndex;
     RDPTile rdpTile = RDPTiles[globalTileIndex];
     if (!renderFlagDynamicTiles(flags)) {
         rdpTile.cms = firstTile ? renderCMS0(flags) : renderCMS1(flags);
@@ -103,7 +113,7 @@ float4 sampleDrawTile(uint t, OtherMode otherMode, RenderFlags flags, int tileIn
         rdpTile.nativeSampler = firstTile ? renderFlagNativeSampler0(flags) : renderFlagNativeSampler1(flags);
     }
 
-    const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex);
+    const GPUTile gpuTile = drawGPUTile(DRAW_RENDER_INDICES.rdpTileIndex, tileIndex);
     const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
     return sampleTexture(otherMode, flags, textureUV, ddxUV, ddyUV, rdpTile, gpuTile, (t == 1) && oneCycleHardwareBug);
 }
@@ -157,8 +167,16 @@ float3 ditherNoise(const OtherMode otherMode, const RenderFlags flags, float2 pi
 }
 
 LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float2 vertexUV, float4 vertexSmoothColor, float4 vertexFlatColor,
-    bool isFrontFace, out float4 resultColor, out float4 resultAlpha) 
+    bool isFrontFace, out float4 resultColor, out float4 resultAlpha
+#ifdef FLAT_DRAW_PARAMS
+    , const FlatDrawParams drawParams
+#endif
+)
 {
+#ifdef FLAT_DRAW_PARAMS
+    drawRenderIndices = unpackRenderIndices(drawParams);
+#endif
+
     // Derivatives first, while every pixel of the quad is still running: they are undefined after a pixel returns, and
     // WGSL refuses them in control flow that can differ between pixels.
     const float ddxDepth = ddx(vertexPosition.z);
@@ -173,7 +191,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     }
 #endif
     
-    const uint instanceIndex = instanceRenderIndices[RENDER_INDEX].instanceIndex;
+    const uint instanceIndex = DRAW_RENDER_INDICES.instanceIndex;
     const float4 vertexColor = renderFlagSmoothShade(rp.flags) ? vertexSmoothColor : float4(vertexFlatColor.rgb, vertexSmoothColor.a);
     const ColorCombiner colorCombiner = { rp.ccL, rp.ccH };
     const bool depthClampNear = renderFlagNoN(rp.flags);
@@ -243,7 +261,14 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     }
     
     float2 lowResUV = vertexUV;
-    if (!renderFlagUpscale2D(rp.flags)) {
+#if defined(RECT_OWN_PIXEL_GRID)
+    // A rect stepped on a grid of its own (below) takes nothing from the screen's.
+    const float2 ownGridStep = float2(DRAW_RENDER_INDICES.rectGridStepU, DRAW_RENDER_INDICES.rectGridStepV);
+    const bool onScreenGrid = !renderFlagRect(rp.flags) || !any(ownGridStep != 0.0f);
+#else
+    const bool onScreenGrid = true;
+#endif
+    if (!renderFlagUpscale2D(rp.flags) && onScreenGrid) {
         // fmod divides, and a GPU that divides with an approximate reciprocal (AMD RDNA3 under RADV) gives back the
         // scale, or a hair less where fmod is frac(x / y) * y (DXIL's), instead of 0 for a pixel on a multiple of a scale
         // that isn't a power of two (3x, 5x, 6x), as any GPU does for a Manual scale that rounds up as a float (3.2):
@@ -285,7 +310,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     // drift off a grid stepped at the scale's width, a column lost or doubled across it. The draw's render indices
     // (rt64_render_indices.h) hold the first texcoords and the steps, 0 for no rect; an axis that doesn't step keeps
     // the first.
-    const RenderIndices gridIndices = instanceRenderIndices[RENDER_INDEX];
+    const RenderIndices gridIndices = DRAW_RENDER_INDICES;
     const float2 gridStep = float2(gridIndices.rectGridStepU, gridIndices.rectGridStepV);
     if (renderFlagRect(rp.flags) && !renderFlagUpscale2D(rp.flags) && any(gridStep != 0.0f)) {
         const float2 gridOrigin = float2(gridIndices.rectGridU, gridIndices.rectGridV);
@@ -299,7 +324,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     // RT64_UPSCALED_RECT_LAST_TEXEL (on with WGSL): a texrect drawn upscaled is kept to the texels the RDP samples, the
     // box from its first pixel's texcoords to its last's that the renderer gives it (rt64_render_indices.h): its last
     // native pixel, drawn at a high resolution, otherwise steps on toward its far edge's, past the picture it shows.
-    const RenderIndices rectIndices = instanceRenderIndices[RENDER_INDEX];
+    const RenderIndices rectIndices = DRAW_RENDER_INDICES;
     if (renderFlagRect(rp.flags) && renderFlagUpscale2D(rp.flags) && (rectIndices.rectTexelMaxU >= rectIndices.rectTexelMinU)) {
         const float2 texelMin = float2(rectIndices.rectTexelMinU, rectIndices.rectTexelMinV);
         const float2 texelMax = float2(rectIndices.rectTexelMaxU, rectIndices.rectTexelMaxV);
@@ -316,7 +341,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         lodScale = FbParams.resolutionScale.y;
     }
     
-    computeLOD(otherMode, instanceRenderIndices[RENDER_INDEX].rdpTileCount, instanceRDPParams[instanceIndex].primLOD, lodScale, ddxVertexUV, ddyVertexUV, tileIndex0, tileIndex1, lodFraction);
+    computeLOD(otherMode, DRAW_RENDER_INDICES.rdpTileCount, instanceRDPParams[instanceIndex].primLOD, lodScale, ddxVertexUV, ddyVertexUV, tileIndex0, tileIndex1, lodFraction);
 
     float4 texVal0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
     float4 texVal1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -354,16 +379,36 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         }
     }
 #else
+    // Without mip LOD every pixel of the draw samples the same tiles.
+    const bool usesLOD = (otherMode.textLOD() == G_TL_LOD);
+    tilePickedPerPixel = usesLOD;
+#ifdef FLAT_DRAW_PARAMS
+    // The same condition as RasterVS's, which packs no tiles for the other draws.
+    const bool flatTiles = !usesLOD && !renderFlagDynamicTiles(rp.flags) && !renderFlagCanDecodeTMEM(rp.flags);
+#endif
     if (renderFlagUsesTexture0(rp.flags)) {
-        const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex0;
-        RDPTile rdpTile = RDPTiles[globalTileIndex];
+        const uint globalTileIndex = DRAW_RENDER_INDICES.rdpTileIndex + tileIndex0;
+        RDPTile rdpTile;
+        GPUTile gpuTile;
+#ifdef FLAT_DRAW_PARAMS
+        if (flatTiles) {
+            const FlatTile flatTile = flatTileOf(drawParams, false);
+            rdpTile = unpackRDPTile(flatTile);
+            gpuTile = unpackGPUTile(flatTile, tileIndex0);
+        }
+        else
+#endif
+        {
+            rdpTile = RDPTiles[globalTileIndex];
+            gpuTile = drawGPUTile(DRAW_RENDER_INDICES.rdpTileIndex, tileIndex0);
+        }
+
         if (!renderFlagDynamicTiles(rp.flags)) {
             rdpTile.cms = renderCMS0(rp.flags);
             rdpTile.cmt = renderCMT0(rp.flags);
             rdpTile.nativeSampler = renderFlagNativeSampler0(rp.flags);
         }
         
-        const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex0);
         const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
         texVal0 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, false);
     }
@@ -371,15 +416,28 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
     if (renderFlagUsesTexture1(rp.flags)) {
         const bool oneCycleHardwareBug = (otherMode.cycleType() == G_CYC_1CYCLE);
         const uint tileIndex = oneCycleHardwareBug ? tileIndex0 : tileIndex1;
-        const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex;
-        RDPTile rdpTile = RDPTiles[globalTileIndex];
+        const uint globalTileIndex = DRAW_RENDER_INDICES.rdpTileIndex + tileIndex;
+        RDPTile rdpTile;
+        GPUTile gpuTile;
+#ifdef FLAT_DRAW_PARAMS
+        if (flatTiles) {
+            const FlatTile flatTile = flatTileOf(drawParams, !oneCycleHardwareBug);
+            rdpTile = unpackRDPTile(flatTile);
+            gpuTile = unpackGPUTile(flatTile, tileIndex);
+        }
+        else
+#endif
+        {
+            rdpTile = RDPTiles[globalTileIndex];
+            gpuTile = drawGPUTile(DRAW_RENDER_INDICES.rdpTileIndex, tileIndex);
+        }
+
         if (!renderFlagDynamicTiles(rp.flags)) {
             rdpTile.cms = oneCycleHardwareBug ? renderCMS0(rp.flags) : renderCMS1(rp.flags);
             rdpTile.cmt = oneCycleHardwareBug ? renderCMT0(rp.flags) : renderCMT1(rp.flags);
             rdpTile.nativeSampler = oneCycleHardwareBug ? renderFlagNativeSampler0(rp.flags) : renderFlagNativeSampler1(rp.flags);
         }
         
-        const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex);
         const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
         const uint nativeSampler = renderFlagNativeSampler1(rp.flags);
         texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, oneCycleHardwareBug);
@@ -487,7 +545,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
 #endif
 
     // Add highlight color to the last step.
-    uint highlightColorUint = instanceRenderIndices[RENDER_INDEX].highlightColor;
+    uint highlightColorUint = DRAW_RENDER_INDICES.highlightColor;
     if (highlightColorUint > 0) {
         float4 highlightColor = RGBA32ToFloat4(highlightColorUint);
         resultColor = lerp(resultColor, highlightColor, highlightColor.a);
@@ -527,7 +585,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
 
 #if defined(DYNAMIC_RENDER_PARAMS)
 RenderParams getRenderParams() {
-    uint instanceIndex = instanceRenderIndices[RENDER_INDEX].instanceIndex;
+    uint instanceIndex = DRAW_RENDER_INDICES.instanceIndex;
     return DynamicRenderParams[instanceIndex];
 }
 #elif defined(SPEC_CONSTANT_RENDER_PARAMS)
@@ -545,6 +603,10 @@ void PSMain(
 #ifdef RT64_RENDER_INDEX_BY_INSTANCE
     , nointerpolation in uint vertexRenderIndex : RENDERINDEX
 #endif
+#ifdef FLAT_DRAW_PARAMS
+    , in FlatDrawParams drawParams
+#endif
+    // After every varying: D3D12 gives it a register, and what follows it no longer lines up with the vertex shader's.
 #if defined(DYNAMIC_RENDER_PARAMS)
     , bool isFrontFace : SV_IsFrontFace
 #endif
@@ -562,6 +624,9 @@ void PSMain(
 #ifdef RT64_RENDER_INDEX_BY_INSTANCE
     gRenderIndex = vertexRenderIndex;
 #endif
+#ifdef FLAT_DRAW_PARAMS
+    drawRenderIndices = unpackRenderIndices(drawParams);
+#endif
 #if !defined(DYNAMIC_RENDER_PARAMS)
 #if !defined(VERTEX_FLAT_COLOR)
     float4 vertexFlatColor = 0.0f;
@@ -571,7 +636,11 @@ void PSMain(
     float4 resultColor;
     float4 resultAlpha;
     float resultDepth;
-    if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, isFrontFace, resultColor, resultAlpha)) {
+    if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, isFrontFace, resultColor, resultAlpha
+#ifdef FLAT_DRAW_PARAMS
+        , drawParams
+#endif
+    )) {
         discard;
     }
 

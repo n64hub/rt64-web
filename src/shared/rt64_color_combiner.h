@@ -559,12 +559,64 @@ namespace interop {
             wrap(i, LowWrap, HighWrap);
         }
 
-        void wrapClamp(inout float i) {
-            wrapInputABD(i);
+        // Of a value known to be between 0 and 1 (unit) only the clamp is left, for what a shade colour interpolated to a
+        // sample outside its triangle (MSAA) goes past them.
+        void wrapClamp(inout float i, bool unit) {
+            if (!unit) {
+                wrapInputABD(i);
+            }
+
             i = clamp(i, 0.0f, 1.0f);
         }
 
-        void runCycle(Inputs inputs, uint cycle, bool twoCycle, inout float4 combinerColor) {
+        // Whether an input is always between 0 and 1, where combinedUnit says so of the cycle before's result. The key's
+        // center and scale, K4 and K5 and the LOD fraction aren't known to be.
+        bool isUnitColorInput(ColorInput colorInput, bool combinedColorUnit, bool combinedAlphaUnit) {
+            switch (colorInput) {
+            case C_COMBINED:
+                return combinedColorUnit;
+            case C_COMBINED_ALPHA:
+                return combinedAlphaUnit;
+            case C_KEY_CENTER:
+            case C_KEY_SCALE:
+            case C_LOD_FRACTION:
+            case C_K4:
+            case C_K5:
+                return false;
+            default:
+                return true;
+            }
+        }
+
+        bool isUnitAlphaInput(AlphaInput alphaInput, bool combinedAlphaUnit) {
+            switch (alphaInput) {
+            case A_COMBINED:
+                return combinedAlphaUnit;
+            case A_LOD_FRACTION:
+                return false;
+            default:
+                return true;
+            }
+        }
+
+        // Whether (A - B) * C + D is between 0 and 1 by its inputs alone, so that no wrap can change it: one input
+        // (C is 0), a product of two (B and D are 0) or a blend of two (B is D), all of them between 0 and 1.
+        bool isUnitColorCycle(ColorInput A, ColorInput B, ColorInput C, ColorInput D, bool combinedColorUnit, bool combinedAlphaUnit) {
+            const bool unitA = isUnitColorInput(A, combinedColorUnit, combinedAlphaUnit);
+            const bool unitC = isUnitColorInput(C, combinedColorUnit, combinedAlphaUnit);
+            const bool unitD = isUnitColorInput(D, combinedColorUnit, combinedAlphaUnit);
+            return unitD && ((C == C_ZERO) || ((B == D) && unitA && unitC));
+        }
+
+        bool isUnitAlphaCycle(AlphaInput A, AlphaInput B, AlphaInput C, AlphaInput D, bool combinedAlphaUnit) {
+            const bool unitA = isUnitAlphaInput(A, combinedAlphaUnit);
+            const bool unitC = isUnitAlphaInput(C, combinedAlphaUnit);
+            const bool unitD = isUnitAlphaInput(D, combinedAlphaUnit);
+            return unitD && ((C == A_ZERO) || ((B == D) && unitA && unitC));
+        }
+
+        // colorUnit and alphaUnit say whether combinerColor is known to be between 0 and 1, going in and coming out.
+        void runCycle(Inputs inputs, uint cycle, bool twoCycle, inout float4 combinerColor, inout bool colorUnit, inout bool alphaUnit) {
             const bool secondCycleInputs = (cycle == 1);
             const ColorInput CA = decodeColorInput(0, secondCycleInputs);
             const ColorInput CB = decodeColorInput(1, secondCycleInputs);
@@ -577,7 +629,7 @@ namespace interop {
             const bool secondCycle = twoCycle && secondCycleInputs;
 
             // Simulate the wrap on the inputs of the second cycle.
-            if (secondCycle) {
+            if (secondCycle && !alphaUnit) {
                 if (AC == A_COMBINED) {
                     wrapInputC(combinerColor.a);
                 }
@@ -587,7 +639,7 @@ namespace interop {
             }
 
             if (!inputs.alphaOnly) {
-                if (secondCycle) {
+                if (secondCycle && !colorUnit) {
                     if (CC == C_COMBINED) {
                         wrapInputC(combinerColor.r);
                         wrapInputC(combinerColor.g);
@@ -606,6 +658,12 @@ namespace interop {
 
             combinerColor.a = (fromAlphaInput(inputs, secondCycle, AA, combinerColor.a) - fromAlphaInput(inputs, secondCycle, AB, combinerColor.a)) *
                 fromAlphaInput(inputs, secondCycle, AC, combinerColor.a) + fromAlphaInput(inputs, secondCycle, AD, combinerColor.a);
+
+            // Known only to a shader made for its combiner: the others would do both.
+#if !defined(DYNAMIC_RENDER_PARAMS) && !defined(SPEC_CONSTANT_LOOPS)
+            colorUnit = isUnitColorCycle(CA, CB, CC, CD, colorUnit, alphaUnit);
+            alphaUnit = isUnitAlphaCycle(AA, AB, AC, AD, alphaUnit);
+#endif
         }
 
         void run(Inputs inputs, out float4 combinerColor, out float alphaCompareValue) {
@@ -613,24 +671,27 @@ namespace interop {
 
             const uint cycleType = inputs.otherMode.cycleType();
             const bool twoCycle = (cycleType == G_CYC_2CYCLE);
+            bool colorUnit = false;
+            bool alphaUnit = false;
             if (cycleType == G_CYC_COPY) {
                 combinerColor = inputs.texVal0.rgba;
             }
             else {
-                runCycle(inputs, twoCycle ? 0 : 1, twoCycle, combinerColor);
+                runCycle(inputs, twoCycle ? 0 : 1, twoCycle, combinerColor, colorUnit, alphaUnit);
             }
 
             alphaCompareValue = combinerColor.a;
+            const bool alphaCompareUnit = alphaUnit;
 
             if (cycleType == G_CYC_2CYCLE) {
-                runCycle(inputs, 1, twoCycle, combinerColor);
+                runCycle(inputs, 1, twoCycle, combinerColor, colorUnit, alphaUnit);
             }
 
-            wrapClamp(combinerColor.r);
-            wrapClamp(combinerColor.g);
-            wrapClamp(combinerColor.b);
-            wrapClamp(combinerColor.a);
-            wrapClamp(alphaCompareValue);
+            wrapClamp(combinerColor.r, colorUnit);
+            wrapClamp(combinerColor.g, colorUnit);
+            wrapClamp(combinerColor.b, colorUnit);
+            wrapClamp(combinerColor.a, alphaUnit);
+            wrapClamp(alphaCompareValue, alphaCompareUnit);
         }
 #endif
     };
