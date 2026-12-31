@@ -293,14 +293,21 @@ namespace RT64 {
         hasMipmaps = false;
         shiftedByHalf = false;
 
-        // Find the matching texture index in the hash map.
-        const auto it = hashMap.find(hash);
-        if (it == hashMap.end()) {
-            textureIndex = 0;
-            return false;
+        // Find the matching texture index in the hash map. A run of draws with the same texture doesn't have to: its last use
+        // left it at the front of the access list.
+        if (!accessList.empty() && (hashes[accessList.front().first] == hash)) {
+            textureIndex = accessList.front().first;
+        }
+        else {
+            const auto it = hashMap.find(hash);
+            if (it == hashMap.end()) {
+                textureIndex = 0;
+                return false;
+            }
+
+            textureIndex = it->second;
         }
 
-        textureIndex = it->second;
         textureReplaced = replacementMapEnabled && (textureReplacements[textureIndex] != nullptr);
 
         if (textureReplaced) {
