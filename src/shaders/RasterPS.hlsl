@@ -127,6 +127,35 @@ float rdpDecalTolerance(float dz, float depth) {
 }
 #endif
 
+// The RDP's noise dither (G_CD_NOISE), as far from the blended colour as it moves each channel, 0 for a draw that gets
+// none. Without the console's grain (EnhancementConfiguration::DitherNoise) only rects that neither test nor write depth
+// get it, a value for each pixel of the output. With it every draw that asks for it does, a value for each native pixel,
+// on the native grid RasterPS aligns texels to, its own for each channel as the RDP's is.
+float3 ditherNoise(const OtherMode otherMode, const RenderFlags flags, float2 pixelPos) {
+    const bool consoleGrain = (FrParams.consoleGrain > 0.0f);
+    if ((FrParams.ditherNoiseMode == DITHER_NOISE_NONE) || (!consoleGrain && (!renderFlagRect(flags) || otherMode.zCmp() || otherMode.zUpd()))) {
+        return 0.0f;
+    }
+
+    int2 noisePos = int2(floor(pixelPos));
+    float range = (7.0f * FrParams.ditherNoiseStrength) / 255.0f;
+    if (consoleGrain) {
+        const float2 alignedPos = floor(pixelPos) + float2(FbParams.horizontalMisalignment, 0.0f);
+        noisePos = int2(floor(alignedPos / max(FbParams.resolutionScale.yy, 1.0f)));
+        range *= FrParams.consoleGrain;
+    }
+
+    // The console's grain is new each game frame, and the same in the frames interpolated from it (grainFrame, the
+    // workload's): frameCount moves on with each of those, which would draw it new several times a game frame.
+    const uint pixelSeed = uint(noisePos.y * 65536 + noisePos.x);
+    uint noiseSeed = consoleGrain ? initRand(FrParams.grainFrame ^ (RENDER_INDEX * 0x9E3779B9u), pixelSeed, 16) : initRand(FrParams.frameCount, RENDER_INDEX * pixelSeed, 16);
+    float3 noise;
+    noise.r = nextRand(noiseSeed);
+    noise.g = nextRand(noiseSeed);
+    noise.b = nextRand(noiseSeed);
+    return (noise - ((FrParams.ditherNoiseMode == DITHER_NOISE_NEGATIVE) ? 1.0f : 0.5f)) * range;
+}
+
 LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float2 vertexUV, float4 vertexSmoothColor, float4 vertexFlatColor,
     bool isFrontFace, out float4 resultColor, out float4 resultAlpha) 
 {
@@ -464,9 +493,32 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         resultColor = lerp(resultColor, highlightColor, highlightColor.a);
     }
     
+    // The RDP adds its noise dither after it blends. An alpha-blended draw that gets it writes its color multiplied by the
+    // blend factor already (RasterShader::createPipeline()'s premultiplied), so that the noise added here is as strong
+    // whatever the factor: added before the target's blend multiplies, a draw of a low factor would need more of it than
+    // the target's range holds, and a white one could only be darkened. The ubershader's pipelines blend every draw so.
+#if defined(WEBGPU) && !defined(DUAL_SOURCE_BLENDING)
+    const float blendFactor = saturate(resultColor.a);
+#else
+    const float blendFactor = saturate(resultAlpha.a);
+#endif
+    const bool noiseDither = (otherMode.rgbDither() == G_CD_NOISE);
+#if defined(DYNAMIC_RENDER_PARAMS)
+    const bool premultiplied = true;
+#else
+    const bool premultiplied = alphaBlend && noiseDither;
+#endif
+    if (premultiplied) {
+        resultColor.rgb = saturate(resultColor.rgb) * blendFactor;
+    }
+
+    if (noiseDither) {
+        resultColor.rgb += ditherNoise(otherMode, rp.flags, vertexPosition.xy);
+    }
+
 #ifdef DYNAMIC_RENDER_PARAMS
     if (FrParams.viewUbershaders) {
-        resultColor.rgb = lerp(resultColor.rgb, float3(1.0f, 0.0f, 0.0f), 0.5f);
+        resultColor.rgb = lerp(resultColor.rgb, float3(blendFactor, 0.0f, 0.0f), 0.5f);
     }
 #endif
     

@@ -64,6 +64,7 @@ namespace RT64 {
         const RenderShader *vertexShader;
         const RenderShader *pixelShader;
         bool alphaBlend;
+        bool premultiplied; // The color by the blend factor already (RasterPS.hlsl, the noise dither).
         bool culling;
         bool NoN;
         bool zCmp;
@@ -118,6 +119,8 @@ namespace RT64 {
         // The three dither noise passes for a depth-tested draw (the console's grain).
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseDepthPipelines[3];
 
+        // Not drawn with, like the three above, which are never made: RasterPS adds the noise (its ditherNoise()). They stay
+        // where ports' own patches have them.
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubNegativePipeline;

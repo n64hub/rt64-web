@@ -361,6 +361,7 @@ namespace RT64 {
         creation.cvgAdd = (desc.otherMode.cvgDst() == CVG_DST_WRAP) || (desc.otherMode.cvgDst() == CVG_DST_SAVE);
         creation.NoN = desc.flags.NoN;
         creation.usesHDR = desc.flags.usesHDR;
+        creation.premultiplied = creation.alphaBlend && (desc.otherMode.rgbDither() == G_CD_NOISE);
     }
 
     // The same for two descriptions whose pipelines differ only in their shaders (setPipelineState()).
@@ -368,7 +369,7 @@ namespace RT64 {
         PipelineCreation creation;
         setPipelineState(desc, creation);
         return (creation.alphaBlend ? 0x1U : 0U) | (creation.culling ? 0x2U : 0U) | (creation.zCmp ? 0x4U : 0U) | (creation.zUpd ? 0x8U : 0U) |
-            (creation.cvgAdd ? 0x10U : 0U) | (creation.NoN ? 0x20U : 0U) | (creation.usesHDR ? 0x40U : 0U);
+            (creation.cvgAdd ? 0x10U : 0U) | (creation.NoN ? 0x20U : 0U) | (creation.usesHDR ? 0x40U : 0U) | (creation.premultiplied ? 0x80U : 0U);
     }
 
     RasterShader::~RasterShader() { }
@@ -471,6 +472,11 @@ namespace RT64 {
             targetBlend.srcBlend = dualSource ? RenderBlend::SRC1_ALPHA : RenderBlend::SRC_ALPHA;
             targetBlend.dstBlend = dualSource ? RenderBlend::INV_SRC1_ALPHA : RenderBlend::INV_SRC_ALPHA;
             targetBlend.blendOp = RenderBlendOperation::ADD;
+
+            // RasterPS has multiplied the color by the factor itself, to add its noise dither after it.
+            if (c.premultiplied) {
+                targetBlend.srcBlend = RenderBlend::ONE;
+            }
         }
 
         // Emulating coverage wrap requires turning the alpha blending into an additive mode.
@@ -654,6 +660,7 @@ namespace RT64 {
         creation.vertexShader = vertexShader.get();
         creation.pixelShader = pixelShader.get();
         creation.alphaBlend = true;
+        creation.premultiplied = true;
         creation.culling = false;
         creation.NoN = true;
         creation.usesHDR = shaderLibrary->usesHDR;
@@ -742,19 +749,6 @@ namespace RT64 {
         targetBlend.srcBlendAlpha = RenderBlend::ZERO;
         targetBlend.dstBlendAlpha = RenderBlend::ONE;
         targetBlend.blendOpAlpha = RenderBlendOperation::ADD;
-
-        // The same three passes for a depth-tested draw (EnhancementConfiguration::DitherNoise, the console's grain): only where
-        // the draw itself passed its depth test, its own depth or nearer, writing none.
-        RenderGraphicsPipelineDesc depthDesc = postBlendDesc;
-        depthDesc.depthEnabled = true;
-        depthDesc.depthWriteEnabled = false;
-        depthDesc.depthFunction = RenderComparisonFunction::LESS_EQUAL;
-        postBlendDitherNoiseDepthPipelines[0] = device->createGraphicsPipeline(depthDesc);
-        depthDesc.pixelShader = postBlendSubPixelShader.get();
-        depthDesc.renderTargetBlend[0].blendOp = RenderBlendOperation::REV_SUBTRACT;
-        postBlendDitherNoiseDepthPipelines[1] = device->createGraphicsPipeline(depthDesc);
-        depthDesc.pixelShader = postBlendSubNegativePixelShader.get();
-        postBlendDitherNoiseDepthPipelines[2] = device->createGraphicsPipeline(depthDesc);
 
         postBlendDitherNoiseAddPipeline = device->createGraphicsPipeline(postBlendDesc);
 

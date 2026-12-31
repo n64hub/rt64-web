@@ -58,9 +58,6 @@ namespace RT64 {
                 // depth before it.
                 bool groupNearer;
 
-                // The dither noise passes test depth as the draw did (the console's grain, EnhancementConfiguration::DitherNoise).
-                bool postBlendDitherNoiseDepth;
-
 #           if RT64_EXACT_PRIM_DEPTH
                 // The depth a G_ZS_PRIM draw's viewport range is narrowed to (RT64_EXACT_PRIM_DEPTH), or -1.
                 float primDepth;
