@@ -313,18 +313,13 @@ namespace RT64 {
             textureDimensions = cachedTextureDimensions[textureIndex];
         }
 
-        // Remove the existing entry from the list if it exists. A use is marked twice, when the state prepares the
-        // workload and when the workload is drawn, a few workloads apart, so the entry keeps the later of the two.
-        uint64_t accessFrame = submissionFrame;
+        // Move the texture's entry to the front of the list, where its iterator stays valid: every texture in the hash map
+        // has one, from add() until evict(). A use is marked twice, when the state prepares the workload and when the
+        // workload is drawn, a few workloads apart, so the entry keeps the later of the two.
         AccessList::iterator listIt = listIterators[textureIndex];
-        if (listIt != accessList.end()) {
-            accessFrame = std::max(accessFrame, listIt->second);
-            accessList.erase(listIt);
-        }
-
-        // Push a new access entry to the front of the list and store the new iterator.
-        accessList.push_front({ textureIndex, accessFrame });
-        listIterators[textureIndex] = accessList.begin();
+        assert(listIt != accessList.end());
+        listIt->second = std::max(listIt->second, submissionFrame);
+        accessList.splice(accessList.begin(), accessList, listIt);
         return true;
     }
 
@@ -1765,17 +1760,28 @@ namespace RT64 {
     }
 
     void TextureCache::decrementLock() {
-        std::unique_lock lock(textureMapMutex);
-        lockCounter--;
+        // A scene change evicts a whole scene's textures at once, and deleting one can take several driver calls. Each
+        // call only takes a share of those waiting, and deletes them once the mutex is released, so neither this thread
+        // nor the ones that look textures up wait for all of them in one frame. An evicted texture is out of the map, so
+        // nothing can find it again once no locks are active, and the ones left can wait for any later call.
+        thread_local std::vector<Texture *> texturesToDelete;
+        {
+            std::unique_lock lock(textureMapMutex);
+            lockCounter--;
 
-        if (lockCounter == 0) {
-            // Delete evicted textures from texture map.
-            for (Texture *texture : textureMap.evictedTextures) {
-                delete texture;
+            if (lockCounter == 0) {
+                std::vector<Texture *> &evictedTextures = textureMap.evictedTextures;
+                const size_t deleteCount = std::min(evictedTextures.size() / 32 + 2, evictedTextures.size());
+                texturesToDelete.assign(evictedTextures.end() - deleteCount, evictedTextures.end());
+                evictedTextures.resize(evictedTextures.size() - deleteCount);
             }
-
-            textureMap.evictedTextures.clear();
         }
+
+        for (Texture *texture : texturesToDelete) {
+            delete texture;
+        }
+
+        texturesToDelete.clear();
     }
 
     void TextureCache::waitForAllStreamThreads(bool clearQueueImmediately) {
