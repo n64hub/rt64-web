@@ -11,13 +11,15 @@
 #include "FlatDrawParamsPacking.hlsli"
 #include "Library.hlsli"
 
+// With RT64_FLAT_DRAW_PARAMS, RasterVS hands over the draw's params last: here, and where VSMain calls it below. A macro
+// puts them there, as RasterPS.hlsl's does.
+#ifdef FLAT_DRAW_PARAMS
+#   define RasterVS(...) RasterVS(__VA_ARGS__, out FlatDrawParams oDrawParams)
+#endif
+
 [[vk::push_constant]] ConstantBuffer<RasterParams> gConstants : register(b0, space0);
 
-LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float4 oSmoothColor, out float4 oFlatColor
-#ifdef FLAT_DRAW_PARAMS
-    , out FlatDrawParams oDrawParams
-#endif
-) {
+LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float4 oSmoothColor, out float4 oFlatColor) {
     float4 ndcPos = iPosition;
     
     // Skip any sort of transformation on the coordinates when rendering rects.
@@ -53,6 +55,11 @@ LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in floa
     oDrawParams = packFlatDrawParams(RENDER_INDEX, renderFlagRect(rp.flags), flatTiles && usesTileA, flatTiles && usesTileB);
 #endif
 }
+
+#ifdef FLAT_DRAW_PARAMS
+#   undef RasterVS
+#   define RasterVS(...) RasterVS(__VA_ARGS__, oDrawParams)
+#endif
 
 #if defined(DYNAMIC_RENDER_PARAMS)
 RenderParams getRenderParams() {
@@ -98,10 +105,6 @@ void VSMain(
     gRenderIndex = iInstance;
     oRenderIndex = iInstance;
 #endif
-    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor
-#ifdef FLAT_DRAW_PARAMS
-        , oDrawParams
-#endif
-    );
+    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);
 }
 #endif
