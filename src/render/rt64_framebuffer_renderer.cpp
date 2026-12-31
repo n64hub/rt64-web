@@ -183,6 +183,7 @@ namespace RT64 {
         frameParams.ditherNoiseStrength = 1.0f;
         frameParams.consoleGrain = 0.0f;
         frameParams.grainFrame = 0;
+        frameParams.ditherNoiseMode = DITHER_NOISE_NONE;
 
         shaderUploader = std::make_unique<BufferUploader>(worker->device);
         descCommonSet = std::make_unique<FramebufferRendererDescriptorCommonSet>(shaderLibrary->samplerLibrary, worker->device->getCapabilities().raytracing, worker->device);
@@ -579,16 +580,6 @@ namespace RT64 {
 
         uint32_t firstInstance = 0;
         auto drawCallTriangles = [&](const InstanceDrawCall &drawCall) {
-            // The dither noise passes the loop below draws after this call ("Simulate dither noise"): depth-tested as the
-            // call was when the console's grain says so (InstanceDrawCall::triangles.postBlendDitherNoiseDepth), else
-            // upstream's. Here rather than in the loop, whose lines game ports' own patches change.
-            if (drawCall.triangles.postBlendDitherNoise) {
-                RenderPipeline *const *passes = postBlendDitherNoisePasses[drawCall.triangles.postBlendDitherNoiseDepth ? 1 : 0];
-                postBlendDitherNoiseAddPipeline = passes[0];
-                postBlendDitherNoiseSubPipeline = passes[1];
-                postBlendDitherNoiseSubNegativePipeline = passes[2];
-            }
-
 #       if RT64_COPLANAR_OVERLAYS
             // A coplanar overlay's depth range ends its overlay depth short of the one the loop below set, so it draws
             // that much nearer at the far end and less the nearer the camera (RT64_COPLANAR_OVERLAYS), and that range is
@@ -1632,15 +1623,12 @@ namespace RT64 {
         const uint32_t rawTriVertexCount = drawData.rawTriVertexCount();
 
         // The console's grain this workload draws (EnhancementConfiguration::DitherNoise), new each game frame: seeded by the
-        // workload's id, the same in each frame interpolated from it. Its passes test depth as a 3D draw did.
+        // workload's id, the same in each frame interpolated from it.
         frameParams.consoleGrain = std::max(p.curWorkload->extended.consoleGrain, 0.0f);
         frameParams.grainFrame = uint32_t(p.curWorkload->workloadId);
-        postBlendDitherNoisePasses[0][0] = postBlendDitherNoiseAddPipeline;
-        postBlendDitherNoisePasses[0][1] = postBlendDitherNoiseSubPipeline;
-        postBlendDitherNoisePasses[0][2] = postBlendDitherNoiseSubNegativePipeline;
-        for (int i = 0; i < 3; i++) {
-            postBlendDitherNoisePasses[1][i] = rasterShaderUber->postBlendDitherNoiseDepthPipelines[i].get();
-        }
+        // RasterPS adds the noise in each call's own draw (its ditherNoise()). Upstream's passes over a call after it are never
+        // drawn (triangles.postBlendDitherNoise is false), but stay as upstream has them: game ports' own patches change them.
+        frameParams.ditherNoiseMode = !p.postBlendNoise ? DITHER_NOISE_NONE : p.postBlendNoiseNegative ? DITHER_NOISE_NEGATIVE : DITHER_NOISE_BOTH;
 
         vertexInputSlots[0] = RenderInputSlot(0, PosStride);
         vertexInputSlots[1] = RenderInputSlot(1, TcStride);
@@ -2236,17 +2224,6 @@ namespace RT64 {
                             }
 #                       endif
 
-                            if (p.postBlendNoise) {
-                                // Indicate if post blend dither noise should be applied.
-                                bool rgbDitherNoise = (call.shaderDesc.otherMode.rgbDither() == G_CD_NOISE);
-                                // With the console's grain (EnhancementConfiguration::DitherNoise), a depth-tested rect too, its noise
-                                // passes tested as the draw itself is (below). Without it, as upstream: only rects that neither test
-                                // nor write depth.
-                                const bool upstreamNoise = !call.shaderDesc.otherMode.zCmp() && !call.shaderDesc.otherMode.zUpd();
-                                triangles.postBlendDitherNoise = rgbDitherNoise && ((frameParams.consoleGrain > 0.0f) || upstreamNoise);
-                                triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
-                            }
-
                             break;
                         }
                         case Projection::Type::Triangle: {
@@ -2278,20 +2255,6 @@ namespace RT64 {
                             triangles.scissor = viewportScissorIntersection(viewportClip, triangles.scissor);
                         }
                         
-                        // The console's grain: the RDP dithers every draw whose rgbDither is noise, the 3D ones (perspective,
-                        // orthographic, raw triangles) as much as the rects above, so with it on they get the noise passes too.
-                        // A depth-tested draw's passes test depth as it did (getPipeline's test), so they cover only what it drew.
-                        const interop::OtherMode grainMode = call.shaderDesc.otherMode;
-                        const bool grain3D = (proj.type == Projection::Type::Perspective) || (proj.type == Projection::Type::Orthographic) ||
-                            (proj.type == Projection::Type::Triangle);
-                        if (p.postBlendNoise && (frameParams.consoleGrain > 0.0f) && grain3D && (grainMode.rgbDither() == G_CD_NOISE)) {
-                            triangles.postBlendDitherNoise = true;
-                            triangles.postBlendDitherNoiseNegative = p.postBlendNoiseNegative;
-                        }
-
-                        triangles.postBlendDitherNoiseDepth = triangles.postBlendDitherNoise && (frameParams.consoleGrain > 0.0f) &&
-                            (grainMode.cycleType() != G_CYC_COPY) && grainMode.zCmp() && (grainMode.zMode() != ZMODE_DEC);
-
                         // RT64_FRAME_DUMP's draws.bin: where the call drew, placed as it is drawn.
                         FrameDump *frameDump = FrameDump::get();
                         if ((frameDump != nullptr) && (instanceDrawCall.type != InstanceDrawCall::Type::Unknown)) {

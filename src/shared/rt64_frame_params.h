@@ -6,6 +6,11 @@
 
 #include "shared/rt64_hlsl.h"
 
+// FrameParams' ditherNoiseMode: what the noise dither RasterPS adds to a G_CD_NOISE draw does to its color.
+#define DITHER_NOISE_NONE     0
+#define DITHER_NOISE_BOTH     1
+#define DITHER_NOISE_NEGATIVE 2
+
 #ifdef HLSL_CPU
 namespace interop {
 #endif
@@ -17,6 +22,7 @@ namespace interop {
         // this times upstream's range, seeded by grainFrame (the workload's, the same in each frame interpolated from it).
         float consoleGrain;
         uint grainFrame;
+        uint ditherNoiseMode;
     };
 #ifdef HLSL_CPU
 };
