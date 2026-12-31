@@ -388,8 +388,10 @@ namespace RT64 {
         std::stringstream vss;
         vss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
         vss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
+        // The draw's params come last, put there as RasterVS.hlsl does it, for a game's own patch to these lines.
+        vss << FLAT_DRAW_PARAMS_TEXT("\n#define RasterVS(...) RasterVS(__VA_ARGS__, out FlatDrawParams)\n");
         vss <<
-            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float4, out float4" FLAT_DRAW_PARAMS_TEXT(", out FlatDrawParams") ");"
+            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float4, out float4);"
             "[shader(\"vertex\")]"
             "void VSMain("
             "   in float4 iPosition : POSITION,"
@@ -411,16 +413,19 @@ namespace RT64 {
             vss << FLAT_DRAW_PARAMS_TEXT(", out FlatDrawParams oDrawParams") ") { float4 oFlatColor;";
         }
 
+        vss << FLAT_DRAW_PARAMS_TEXT("\n#undef RasterVS\n#define RasterVS(...) RasterVS(__VA_ARGS__, oDrawParams)\n");
         vss <<
-            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor" FLAT_DRAW_PARAMS_TEXT(", oDrawParams") ");"
+            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);"
             "}";
 
         // Generate pixel shader.
         std::stringstream pss;
         pss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
         pss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
+        // The draw's params come first, put there as RasterPS.hlsl does it, for a game's own patch to these lines.
+        pss << FLAT_DRAW_PARAMS_TEXT("\n#define RasterPS(...) RasterPS(const FlatDrawParams, __VA_ARGS__)\n");
         pss <<
-            "bool RasterPS(const RenderParams, float4, float2, float4, float4, bool, out float4, out float4" FLAT_DRAW_PARAMS_TEXT(", const FlatDrawParams") ");"
+            "bool RasterPS(const RenderParams, float4, float2, float4, float4, bool, out float4, out float4);"
             "[shader(\"pixel\")]"
             "void PSMain("
             "  in float4 vertexPosition : SV_POSITION"
@@ -441,10 +446,11 @@ namespace RT64 {
             pss << "float4 vertexFlatColor = vertexSmoothColor;";
         }
         
+        pss << FLAT_DRAW_PARAMS_TEXT("\n#undef RasterPS\n#define RasterPS(...) RasterPS(drawParams, __VA_ARGS__)\n");
         pss <<
             "   float4 resultColor;"
             "   float4 resultAlpha;"
-            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha" FLAT_DRAW_PARAMS_TEXT(", drawParams") ")) discard;"
+            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha)) discard;"
             "   pixelColor = resultColor;"
             "   pixelAlpha = resultAlpha;"
             "}";
