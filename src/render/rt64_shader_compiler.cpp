@@ -95,6 +95,7 @@ namespace RT64 {
         dxcCompiler->Compile(textBlob, L"", entryName.c_str(), profile.c_str(), arguments.data(), (UINT32)(arguments.size()), nullptr, 0, nullptr, &result);
         checkResultForError(result);
         result->GetResult(shaderBlob);
+        result->Release();
         textBlob->Release();
     }
 
@@ -120,6 +121,7 @@ namespace RT64 {
         dxcLinker->Link(entryName.c_str(), profile.c_str(), libraryBlobNames, libraryBlobCount, nullptr, 0, &result);
         checkResultForError(result);
         result->GetResult(shaderBlob);
+        result->Release();
         dxcLinker->Release();
     }
 };

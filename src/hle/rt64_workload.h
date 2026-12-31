@@ -255,8 +255,10 @@ namespace RT64 {
         } extended;
 
         void reset();
-#   if defined(__EMSCRIPTEN__)
         void trimFramebufferPairs();
+#   if !defined(__EMSCRIPTEN__)
+        uint32_t trimUses = 0;
+        void trimDrawData();
 #   endif
         void resetDrawData();
         void resetDrawDataRanges();
