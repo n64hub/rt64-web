@@ -54,17 +54,6 @@ namespace RT64 {
         2.0f
     };
 
-    // How many of a row's pixels, from the image's left edge, a pair wrote that drew the rows down to rect's bottom: all
-    // of them if it drew more than one row, and otherwise those up to rect's right edge. A scissor that starts left of the
-    // image (gEXSetScissor with G_EX_ORIGIN_CENTER, for a view wider than the image) lets a pair draw to the left of it
-    // alone, which writes none of the image. Taken as it was, that right edge below 0 became a row of about 2 GB, and
-    // the framebuffer's bytes were read past the end of RDRAM: Mario Party 3's Hand, Line and Sinker crashed in a 4:3
-    // window as its START's S came in over the picture's top left corner, the only thing its pair drew, its right edge a
-    // pixel left of the picture and its bottom in the first row.
-    static uint32_t rowPixelsWritten(const FixedRect &rect, int32_t rows, uint32_t imageWidth) {
-        return (rows > 1) ? imageWidth : uint32_t(std::clamp(rect.right(true), 0, int32_t(imageWidth)));
-    }
-
     // State
 
     State::State(uint8_t *RDRAM, uint32_t *MI_INTR_REG, void (*checkInterrupts)()) {
@@ -621,7 +610,7 @@ namespace RT64 {
             auto &colorImg = fbPair.colorImage;
             auto &depthImg = fbPair.depthImage;
             uint32_t colorHeight = fbPair.drawColorRect.bottom(true);
-            uint32_t colorWriteWidth = rowPixelsWritten(fbPair.drawColorRect, colorHeight, colorImg.width);
+            uint32_t colorWriteWidth = (colorHeight > 1) ? colorImg.width : std::min(fbPair.drawColorRect.right(true), int32_t(colorImg.width));
             uint32_t depthWriteWidth = 0;
             RT64::Framebuffer *colorFb = &framebufferManager.get(colorImg.address, colorImg.siz, colorImg.width, colorHeight);
             colorImg.formatChanged = colorFb->widthChanged || colorFb->sizChanged || colorFb->rdramChanged;
@@ -631,7 +620,7 @@ namespace RT64 {
             RT64::Framebuffer *depthFb = nullptr;
             if (fbPair.depthRead || fbPair.depthWrite) {
                 if (!fbPair.drawDepthRect.isNull()) {
-                    depthWriteWidth = rowPixelsWritten(fbPair.drawDepthRect, fbPair.drawColorRect.bottom(true), colorImg.width);
+                    depthWriteWidth = (fbPair.drawColorRect.bottom(true) > 1) ? colorImg.width : std::min(fbPair.drawDepthRect.right(true), int32_t(colorImg.width));
                 }
 
                 depthFb = &framebufferManager.get(depthImg.address, G_IM_SIZ_16b, colorImg.width, colorHeight);
@@ -649,6 +638,15 @@ namespace RT64 {
                     }
                 }
             }
+
+            // A pair that reached into the first row alone wrote as far as its rect's right edge, which is below 0 for one
+            // that drew only left of the image, under a scissor that starts there (gEXSetScissor with G_EX_ORIGIN_CENTER,
+            // for a view wider than the image): it wrote none of it. Taken as it was, that width was a row of about 2 GB,
+            // and the framebuffer's bytes were read past the end of RDRAM: Mario Party 3's Hand, Line and Sinker crashed
+            // in a 4:3 window as its START's S came in over the picture's top left corner, the only thing its pair drew.
+            // Said here and not in the widths' own lines, which games' own patches change or lean on.
+            colorWriteWidth = uint32_t(std::max(int32_t(colorWriteWidth), 0));
+            depthWriteWidth = uint32_t(std::max(int32_t(depthWriteWidth), 0));
 
             // Synchronization will be required unless direct reinterpretation is possible (which is not implemented yet).
 #       if defined(__EMSCRIPTEN__)
@@ -1596,18 +1594,22 @@ namespace RT64 {
                     const auto &colorImg = fbPair.colorImage;
                     const auto &depthImg = fbPair.depthImage;
                     colorHeight = fbPair.drawColorRect.bottom(true);
-                    colorWriteWidth = rowPixelsWritten(fbPair.drawColorRect, colorHeight, colorImg.width);
+                    colorWriteWidth = (colorHeight > 1) ? colorImg.width : std::min(fbPair.drawColorRect.right(true), int32_t(colorImg.width));
                     depthWriteWidth = 0;
                     colorFb = &framebufferManager.get(colorImg.address, colorImg.siz, colorImg.width, colorHeight);
                     depthFb = nullptr;
                     if (fbPair.depthRead || fbPair.depthWrite) {
                         if (!fbPair.drawDepthRect.isEmpty()) {
-                            depthWriteWidth = rowPixelsWritten(fbPair.drawDepthRect, fbPair.drawDepthRect.bottom(true), colorImg.width);
+                            depthWriteWidth = (fbPair.drawDepthRect.bottom(true) > 1) ? colorImg.width : std::min(fbPair.drawDepthRect.right(true), int32_t(colorImg.width));
                         }
 
                         depthFb = &framebufferManager.get(depthImg.address, G_IM_SIZ_16b, colorImg.width, colorHeight);
                         depthFb->everUsedAsDepth = true;
                     }
+
+                    // None for a pair that drew only left of the image, as in submitFramebufferPair().
+                    colorWriteWidth = uint32_t(std::max(int32_t(colorWriteWidth), 0));
+                    depthWriteWidth = uint32_t(std::max(int32_t(depthWriteWidth), 0));
 
                     colorRowStart = fbPair.drawColorRect.top(false);
                     colorRowEnd = fbPair.drawColorRect.bottom(true);
@@ -1694,6 +1696,14 @@ namespace RT64 {
                 // which would write over it as the copies land.
                 thread_local std::vector<uint8_t> colorCopied;
                 colorCopied.assign(maxFramebufferPair - framebufferPairCursor, 1);
+
+                // A pair that wrote none of its color image has nothing to copy.
+                for (uint32_t p = framebufferPairCursor; p < maxFramebufferPair; p++) {
+                    if (getFramebufferPairs(p) && (colorWriteWidth == 0)) {
+                        colorCopied[p - framebufferPairCursor] = 0;
+                    }
+                }
+
                 if (copyLate && ext.emulatorConfig->framebuffer.renderToRAMLateDepthOnly) {
                     for (uint32_t p = framebufferPairCursor; p < maxFramebufferPair; p++) {
                         if (!getFramebufferPairs(p)) {
@@ -1916,7 +1926,7 @@ namespace RT64 {
                         }
 
                         // Copy results from render targets back to RAM.
-                        if (colorCopied[pairCursor - framebufferPairCursor] && (colorWriteWidth > 0)) {
+                        if (colorCopied[pairCursor - framebufferPairCursor]) {
                             colorFb->copyRenderTargetToNative(ext.framebufferGraphicsWorker, colorTarget, colorWriteWidth, colorRowStart, colorRowEnd, colorImg.fmt, ditherRandomSeed++, ext.shaderLibrary);
                         }
 
@@ -1950,7 +1960,7 @@ namespace RT64 {
                 pairCursor = framebufferPairCursor;
                 while (pairCursor < maxFramebufferPair) {
                     if (getFramebufferPairs(pairCursor)) {
-                        if (colorCopied[pairCursor - framebufferPairCursor] && (colorWriteWidth > 0)) {
+                        if (colorCopied[pairCursor - framebufferPairCursor]) {
                             copyToRAM(colorFb, colorWriteWidth, colorRowStart, std::min(colorRowEnd, colorFb->height));
                         }
 
