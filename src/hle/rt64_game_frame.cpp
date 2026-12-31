@@ -2711,18 +2711,18 @@ namespace RT64 {
             pairBeside();
         }
 
-        // Two rects paired at another scale that meet here (an edge of one on an edge of the other, overlapping along
-        // it) and did not meet in the frame before are drawn meeting in the frames between too, that edge of each
-        // between there and the middle of where the two were: drawn each between its own, they would open a gap where
-        // they meet, or lay one over the other. Mario Party 2 shrinks a speech box as it closes, its picture drawn as
-        // strips of rows, and re-cuts the strips as it does: the frame before drew a 2-pixel strip between each two
-        // that it no longer draws, the strips left moved apart at their meeting edges (a pixel up above, a pixel down
-        // below), and the frame between showed a row of what is behind across the text at each.
+        // Two rects paired at another scale that meet here along the whole of an edge (meetsAt), as the strips of one
+        // picture do, and did not meet in the frame before are drawn meeting in the frames between too, that edge of
+        // each between there and the middle of where the two were: drawn each between its own, they would open a gap
+        // where they meet, or lay one over the other. Mario Party 2 shrinks a speech box as it closes, its picture
+        // drawn as strips of rows, and re-cuts the strips as it does: the frame before drew a 2-pixel strip between
+        // each two that it no longer draws, the strips left moved apart at their meeting edges (a pixel up above, a
+        // pixel down below), and the frame between showed a row of what is behind across the text at each. Not along a
+        // part of an edge, which is another picture lying there: the same box opens and closes with an arrow and the
+        // speaker's portrait over it, and in a game frame where the edge of one of those came to the row two strips
+        // meet at, one strip took its move for that edge and the other kept its own, a line of what is behind across
+        // the whole box (n64hub/mario-party-trinity-recomp#977).
         if (!untextured) {
-            auto overlaps = [](int32_t aUl, int32_t aLr, int32_t bUl, int32_t bLr) {
-                return (aUl < bLr) && (bUl < aLr);
-            };
-
             for (size_t a = 0; a < curRects.size(); a++) {
                 if (curScaled[a] && !curJoined[a]) {
                     curPrevRect[a] = prevRects[curFound[a]].call->rect;
@@ -2739,12 +2739,12 @@ namespace RT64 {
                     const FixedRect &cb = curRects[b].call->rect;
                     const FixedRect &pa = prevRects[curFound[a]].call->rect;
                     const FixedRect &pb = prevRects[curFound[b]].call->rect;
-                    if (overlaps(ca.ulx, ca.lrx, cb.ulx, cb.lrx) && (ca.lry == cb.uly) && (pa.lry != pb.uly)) {
+                    if ((meetsAt(ca, cb) == 2) && (ca.lry == cb.uly) && (pa.lry != pb.uly)) {
                         curPrevRect[a].lry = curPrevRect[b].uly = (pa.lry + pb.uly) / 2;
                         curJoined[a] = curJoined[b] = true;
                     }
 
-                    if (overlaps(ca.uly, ca.lry, cb.uly, cb.lry) && (ca.lrx == cb.ulx) && (pa.lrx != pb.ulx)) {
+                    if ((meetsAt(ca, cb) == 4) && (ca.lrx == cb.ulx) && (pa.lrx != pb.ulx)) {
                         curPrevRect[a].lrx = curPrevRect[b].ulx = (pa.lrx + pb.ulx) / 2;
                         curJoined[a] = curJoined[b] = true;
                     }
