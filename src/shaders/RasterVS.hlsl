@@ -8,11 +8,16 @@
 #include "shared/rt64_render_flags.h"
 
 #include "FbRendererCommon.hlsli"
+#include "FlatDrawParamsPacking.hlsli"
 #include "Library.hlsli"
 
 [[vk::push_constant]] ConstantBuffer<RasterParams> gConstants : register(b0, space0);
 
-LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float4 oSmoothColor, out float4 oFlatColor) {
+LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float4 oSmoothColor, out float4 oFlatColor
+#ifdef FLAT_DRAW_PARAMS
+    , out FlatDrawParams oDrawParams
+#endif
+) {
     float4 ndcPos = iPosition;
     
     // Skip any sort of transformation on the coordinates when rendering rects.
@@ -38,6 +43,15 @@ LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in floa
     oUV = iUV;
     oSmoothColor = iColor;
     oFlatColor = iColor;
+
+#ifdef FLAT_DRAW_PARAMS
+    // The tiles RasterPS takes from here (its flatTiles), and of those only the ones it samples.
+    const bool flatTiles = (otherMode.textLOD() != G_TL_LOD) && !renderFlagDynamicTiles(rp.flags) && !renderFlagCanDecodeTMEM(rp.flags);
+    const bool oneCycle = (otherMode.cycleType() == G_CYC_1CYCLE);
+    const bool usesTileA = renderFlagUsesTexture0(rp.flags) || (renderFlagUsesTexture1(rp.flags) && oneCycle);
+    const bool usesTileB = renderFlagUsesTexture1(rp.flags) && !oneCycle;
+    oDrawParams = packFlatDrawParams(RENDER_INDEX, renderFlagRect(rp.flags), flatTiles && usesTileA, flatTiles && usesTileB);
+#endif
 }
 
 #if defined(DYNAMIC_RENDER_PARAMS)
@@ -72,6 +86,9 @@ void VSMain(
     // Last, so that it takes the same location as the pixel shaders' (RasterRenderIndex.hlsli).
     , nointerpolation out uint oRenderIndex : RENDERINDEX
 #endif
+#ifdef FLAT_DRAW_PARAMS
+    , out FlatDrawParams oDrawParams
+#endif
 )
 {
 #if !defined(DYNAMIC_RENDER_PARAMS) && !defined(VERTEX_FLAT_COLOR)
@@ -81,6 +98,10 @@ void VSMain(
     gRenderIndex = iInstance;
     oRenderIndex = iInstance;
 #endif
-    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);
+    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor
+#ifdef FLAT_DRAW_PARAMS
+        , oDrawParams
+#endif
+    );
 }
 #endif

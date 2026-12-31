@@ -374,6 +374,13 @@ namespace RT64 {
 
     RasterShader::~RasterShader() { }
 
+    // What the entry points hand over besides with RT64_FLAT_DRAW_PARAMS, as RasterVS.hlsl's and RasterPS.hlsl's own do.
+#ifdef RT64_FLAT_DRAW_PARAMS
+#   define FLAT_DRAW_PARAMS_TEXT(text) text
+#else
+#   define FLAT_DRAW_PARAMS_TEXT(text) ""
+#endif
+
     RasterShaderText RasterShader::generateShaderText(const ShaderDescription &desc, bool multisampling) {
         const std::string renderParamsCode = desc.toShader();
 
@@ -382,7 +389,7 @@ namespace RT64 {
         vss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
         vss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
         vss <<
-            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float4, out float4);"
+            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float4, out float4" FLAT_DRAW_PARAMS_TEXT(", out FlatDrawParams") ");"
             "[shader(\"vertex\")]"
             "void VSMain("
             "   in float4 iPosition : POSITION,"
@@ -394,13 +401,18 @@ namespace RT64 {
 
         if (!desc.flags.smoothShade) {
             vss << ", out float4 oFlatColor : COLOR1) {";
+#       ifdef RT64_FLAT_DRAW_PARAMS
+            // Over the ") {": a game's own patch to the lines above still applies with that line as it was.
+            vss.seekp(-3, std::ios_base::cur);
+            vss << ", out FlatDrawParams oDrawParams) {";
+#       endif
         }
         else {
-            vss << ") { float4 oFlatColor;";
+            vss << FLAT_DRAW_PARAMS_TEXT(", out FlatDrawParams oDrawParams") ") { float4 oFlatColor;";
         }
 
         vss <<
-            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);"
+            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor" FLAT_DRAW_PARAMS_TEXT(", oDrawParams") ");"
             "}";
 
         // Generate pixel shader.
@@ -408,7 +420,7 @@ namespace RT64 {
         pss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
         pss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
         pss <<
-            "bool RasterPS(const RenderParams, float4, float2, float4, float4, bool, out float4, out float4);"
+            "bool RasterPS(const RenderParams, float4, float2, float4, float4, bool, out float4, out float4" FLAT_DRAW_PARAMS_TEXT(", const FlatDrawParams") ");"
             "[shader(\"pixel\")]"
             "void PSMain("
             "  in float4 vertexPosition : SV_POSITION"
@@ -420,6 +432,7 @@ namespace RT64 {
         }
 
         pss <<
+            FLAT_DRAW_PARAMS_TEXT(", in FlatDrawParams drawParams")
             ", out float4 pixelColor : SV_TARGET0"
             ", out float4 pixelAlpha : SV_TARGET1"
             ") {";
@@ -431,7 +444,7 @@ namespace RT64 {
         pss <<
             "   float4 resultColor;"
             "   float4 resultAlpha;"
-            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha)) discard;"
+            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha" FLAT_DRAW_PARAMS_TEXT(", drawParams") ")) discard;"
             "   pixelColor = resultColor;"
             "   pixelAlpha = resultAlpha;"
             "}";

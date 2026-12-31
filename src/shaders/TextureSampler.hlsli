@@ -64,8 +64,26 @@
     }
 #else
 #define tileTMEM(gpuTile) gTMEM[NonUniformResourceIndex((gpuTile).textureIndex)]
+// Each draw is a call of its own, so its pixels all sample one texture unless mip LOD picks the tile per pixel. Only then
+// is the index marked non-uniform, which costs a GPU that indexes descriptors per pixel (NVIDIA's before Turing, the
+// Switch's among them) a loop over the textures of the pixels it runs together. The ubershader, which would hold every
+// sample twice, marks it always, and so does DXIL: dxc merges the two branches' indexing there, and the mark is gone from
+// the draws with mip LOD too.
+#if defined(DYNAMIC_RENDER_PARAMS) || !defined(__spirv__)
 #define TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL) return TEXTURE_CALL(gTextures[NonUniformResourceIndex((gpuTile).textureIndex)]);
+#else
+#define TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL) \
+    if (tilePickedPerPixel) { \
+        return TEXTURE_CALL(gTextures[NonUniformResourceIndex((gpuTile).textureIndex)]); \
+    } \
+    else { \
+        return TEXTURE_CALL(gTextures[(gpuTile).textureIndex]); \
+    }
 #endif
+#endif
+
+// Whether the draw's tiles are picked per pixel (mip LOD), which RasterPS sets before it samples them.
+static bool tilePickedPerPixel = true;
 
 // The GPU tile of the draw's tile tileIndex (0 to 7).
 GPUTile drawGPUTile(uint rdpTileIndex, uint tileIndex) {
