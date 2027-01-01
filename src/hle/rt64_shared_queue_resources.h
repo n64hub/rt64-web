@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "common/rt64_common.h"
@@ -49,6 +50,23 @@ namespace RT64 {
         uint32_t interpolationAddress = 0;
     };
 
+#if !defined(__EMSCRIPTEN__)
+    // SharedQueueResources::workloadMutex, with the count of the presents waiting for it. The present queue calls this
+    // lock(), which counts; the workload thread's std::scoped_lock<std::mutex> takes the mutex as a std::mutex, which doesn't.
+    // That thread lets a waiting present have it before it draws its next frame (WorkloadQueue::threadRenderFrame()).
+    struct PresentCountingMutex : std::mutex {
+        std::atomic<uint32_t> presentsLocking = 0;
+
+        void lock() {
+            presentsLocking++;
+            std::mutex::lock();
+            presentsLocking--;
+        }
+    };
+#else
+    typedef std::mutex PresentCountingMutex;
+#endif
+
     struct SharedQueueResources {
         // Render configuration.
         uint32_t swapChainWidth = 0;
@@ -85,12 +103,7 @@ namespace RT64 {
         uint32_t interpolatedFramesIndex = 0;
         std::mutex interpolatedMutex;
         std::condition_variable interpolatedCondition;
-        std::mutex workloadMutex;
-#   if !defined(__EMSCRIPTEN__)
-        // The presents waiting for workloadMutex, which the workload thread lets have it before it draws its next frame
-        // (WorkloadQueue::threadRenderFrame()).
-        std::atomic<uint32_t> presentsLocking = 0;
-#   endif
+        PresentCountingMutex workloadMutex;
 #   if defined(__EMSCRIPTEN__)
         // Whether the game's list is in its full sync, from GBI_RDP::fullSync()'s ListGPUWait until
         // State::advanceWorkload() queues its workload: its waits for the device thread (a readback of what it drew
@@ -142,17 +155,6 @@ namespace RT64 {
             }
         };
 #   endif
-
-        // Locks workloadMutex for a present.
-        void lockWorkloadsForPresent() {
-#       if !defined(__EMSCRIPTEN__)
-            presentsLocking++;
-            workloadMutex.lock();
-            presentsLocking--;
-#       else
-            workloadMutex.lock();
-#       endif
-        }
 
         void setSwapChainSize(uint32_t width, uint32_t height) {
             std::scoped_lock<std::mutex> configurationLock(configurationMutex);
