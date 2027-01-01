@@ -279,7 +279,7 @@ namespace RT64 {
                     // and Firefox stopped on a call through the freed texture's wrapper.
                     if (!shownAgain && ((frameCounters.count == 1) || (!usingMSAA && (frameCounters.count > 1)))) {
                         lockedWorkloadMutex = true;
-                        ext.sharedResources->workloadMutex.lock();
+                        ext.sharedResources->lockWorkloadsForPresent();
                     }
 
                     framesToPresent = shownAgain ? 0 : frameCounters.count;
@@ -311,7 +311,7 @@ namespace RT64 {
                 }
                 else {
                     lockedWorkloadMutex = true;
-                    ext.sharedResources->workloadMutex.lock();
+                    ext.sharedResources->lockWorkloadsForPresent();
                 }
 
                 RenderTargetKey colorTargetKey(presentFb->addressStart, presentFb->width, presentFb->siz, Framebuffer::Type::Color);
@@ -353,7 +353,7 @@ namespace RT64 {
                 scratchFb.siz = present.screenVI.fbSiz();
 
                 lockedWorkloadMutex = true;
-                ext.sharedResources->workloadMutex.lock();
+                ext.sharedResources->lockWorkloadsForPresent();
 
                 RenderTargetKey colorTargetKey(fbAddress, scratchFb.width, scratchFb.siz, Framebuffer::Type::Color);
                 colorTarget = &targetManager.get(colorTargetKey, true);
@@ -413,12 +413,15 @@ namespace RT64 {
         // kept, since a plan moved straight back is late again at the next frame that takes a little longer. It moves
         // back a refresh, by a frame's last present left out, once each frame of AheadSeconds was drawn a refresh and a
         // quarter early (so the next slow one isn't late there), or at once when one is drawn a whole game frame early
-        // (after a stall, or where the display is slower than the game). RT64's own way back, a frame interpolated less
-        // in the next game frame whenever one waits for a present (frameReduction in WorkloadQueue), isn't used with
-        // newestFrameFirst: a refresh of spare set it off at once, and a 30 fps game's frame at 60 Hz then had one
-        // present, for two refreshes, planned on none. The plan started again at the edge it had left, was late there
-        // again, and so on: Mario Party 3's hub at 60 Hz left 80 of 45 s' 2700 refreshes without a new frame in one play
-        // and none in another, as the game's start fell in the refresh.
+        // (after a stall, or where the display is slower than the game). Either is settled as soon as it is known, not at the
+        // refresh left out: settled there, the next frame was planned on a refresh already come and its interpolated one,
+        // drawn only once this frame is done, had a refresh less, so it could go out a refresh later, as early as before,
+        // and the next frame left its last present out again (n64hub/mario-party-trinity-recomp#988).
+        // RT64's own way back, a frame interpolated less in the next game frame whenever one waits for a present
+        // (frameReduction in WorkloadQueue), isn't used with newestFrameFirst: a refresh of spare set it off at once, and
+        // a 30 fps game's frame at 60 Hz then had one present, for two refreshes, planned on none. The plan started again
+        // at the edge it had left, was late there again, and so on: Mario Party 3's hub at 60 Hz left 80 of 45 s' 2700
+        // refreshes without a new frame in one play and none in another, as the game's start fell in the refresh.
         // A display less than twice as fast as the game has one present for some game frames and two for others (a game
         // fast-forwarded to 90 a second at 120 Hz: 1, 1, 2), and the ones of one present are planned too, or each would
         // end the plan.
@@ -513,6 +516,25 @@ namespace RT64 {
 
         // The refresh this present of the game frame waited for, if it was planned.
         Timestamp plannedRefresh;
+
+        // Whether this game frame's last planned present is left out, the plan a refresh back.
+        bool lastLeftOut = false;
+        const auto leaveLastOut = [&]() {
+            framesAhead = 0;
+            frameRefreshCount = uint32_t(plannedCount - 1);
+            lastLeftOut = true;
+        };
+
+        // Nothing more of this game frame is shown: the frames after it can draw into its targets.
+        const auto endFrame = [&]() {
+            {
+                std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                frameCounters.presented = frameCounters.count;
+                frameCounters.shown = true;
+            }
+
+            ext.sharedResources->interpolatedCondition.notify_all();
+        };
 #   endif
 
         // Create the framebuffers if necessary.
@@ -526,6 +548,13 @@ namespace RT64 {
         }
         
         for (int32_t i = 0; i < framesToPresent; i++) {
+#       if !defined(__EMSCRIPTEN__)
+            if (lastLeftOut && (i == (plannedCount - 1))) {
+                endFrame();
+                break;
+            }
+#       endif
+
             uint32_t frameCountersNextPresented = 0;
             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
                 // Stall until the interpolated color target is available.
@@ -575,18 +604,16 @@ namespace RT64 {
                             if (lastPlanned) {
                                 Timer::preciseSleepUntil(plannedRefresh - plannedPeriod / 4);
                                 framesAhead = (newerFrame() == NewerDrawn) ? (framesAhead + 1) : 0;
+                                if (framesAhead > (viOriginalRate * AheadSeconds)) {
+                                    leaveLastOut();
+                                    endFrame();
+                                    break;
+                                }
                             }
 
                             Timer::preciseSleepUntil(plannedRefresh);
                             const Timestamp nextDue = frameRefresh + plannedPeriod * plannedCount - std::chrono::microseconds(100);
                             newerDue = (Timer::current() + plannedPeriod / 2) >= nextDue;
-
-                            // Left out for the next frame, and the plan moves back a refresh.
-                            if (!newerDue && lastPlanned && (framesAhead > (viOriginalRate * AheadSeconds))) {
-                                framesAhead = 0;
-                                frameRefreshCount = uint32_t(i);
-                                newerDue = true;
-                            }
                         }
                         else if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
                             PhaseTimer sleepTimer(this, PhaseSleep);
@@ -605,14 +632,12 @@ namespace RT64 {
                             }
                         }
 
-                        interpolatedLock.lock();
                         if (newer == NewerDrawn) {
-                            frameCounters.presented = frameCounters.count;
-                            frameCounters.shown = true;
-                            interpolatedLock.unlock();
-                            ext.sharedResources->interpolatedCondition.notify_all();
+                            endFrame();
                             break;
                         }
+
+                        interpolatedLock.lock();
                     }
 #               endif
                     frameCountersNextPresented = frameCounters.presented + 1;
@@ -756,7 +781,12 @@ namespace RT64 {
 
                 // The next frame is drawn already, a whole game frame early: this one's last present is left out.
                 if (newerFrame() == NewerDrawn) {
-                    framesAhead = viOriginalRate * AheadSeconds;
+                    if (plannedCount > 1) {
+                        leaveLastOut();
+                    }
+                    else {
+                        framesAhead = viOriginalRate * AheadSeconds;
+                    }
                 }
             }
 #       endif

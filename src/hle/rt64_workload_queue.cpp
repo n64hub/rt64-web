@@ -629,6 +629,15 @@ namespace RT64 {
         uint32_t overrideTargetModifier, bool uploadVelocity, bool uploadExtras, bool interpolateTiles, bool interpolateLookAts)
     {
 #   if ENABLE_HIGH_RESOLUTION_RENDERER
+#   if !defined(__EMSCRIPTEN__)
+        // A present waiting for the mutex goes first. This thread could take it again at once, for frame after frame, and
+        // a game frame's first present then missed its refresh: at 120 Hz, once two of the next frames' targets came
+        // free together (n64hub/mario-party-trinity-recomp#988).
+        while (ext.sharedResources->presentsLocking > 0) {
+            std::this_thread::yield();
+        }
+#   endif
+
         std::scoped_lock<std::mutex> managerLock(ext.sharedResources->workloadMutex);
         FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
         RenderTargetManager &targetManager = ext.sharedResources->renderTargetManager;
@@ -1715,6 +1724,16 @@ namespace RT64 {
 
                 ext.sharedResources->viOriginalRate = lastWorkload.viOriginalRate;
                 
+                // The time this frame waits for the frames before it to be presented isn't time it takes to draw, and is left
+                // out of the time its frames have below. Counted, a frame drawn early, which waits the longest, had the least
+                // time left, and its interpolated frames were skipped as late (n64hub/mario-party-trinity-recomp#988).
+                int64_t presentWaitMicro = 0;
+                const auto waitForPresents = [&](std::unique_lock<std::mutex> &interpolatedLock, const auto &presented) {
+                    const int64_t waitStartMicro = workloadTimer.elapsedMicroseconds();
+                    ext.sharedResources->interpolatedCondition.wait(interpolatedLock, presented);
+                    presentWaitMicro += workloadTimer.elapsedMicroseconds() - waitStartMicro;
+                };
+
                 // Get the current and previous set of frame counters. The other set can be in use by the present queue. Skip if no new present event has arrived before this workload event.
                 InterpolatedFrameCounters &prevFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
                 const bool useDifferentCounters = (lastPresentId != workload.presentId);
@@ -1729,7 +1748,7 @@ namespace RT64 {
                 // if the frame counter has never presented anything yet, as it'll only be a valid value if the previous present event actually did something.
                 else if (generateInterpolatedFrames) {
                     std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
-                    ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+                    waitForPresents(interpolatedLock, [&]() {
                         return (prevFrameCounters.presented == 0) || (prevFrameCounters.presented >= prevFrameCounters.available);
                     });
                 }
@@ -1738,7 +1757,7 @@ namespace RT64 {
 #           if RT64_GAME_FRAME_WORKLOADS
                 // Not while a present holds them (InterpolatedFrameCounters::inUse): the frame it shows has ended, so it does.
                 std::unique_lock<std::mutex> curInterpolatedLock(ext.sharedResources->interpolatedMutex);
-                ext.sharedResources->interpolatedCondition.wait(curInterpolatedLock, [&]() {
+                waitForPresents(curInterpolatedLock, [&]() {
                     return !curFrameCounters.inUse || !threadsRunning;
                 });
 #           endif
@@ -1785,7 +1804,7 @@ namespace RT64 {
                 }
                 
                 const int64_t originalTimeMicro = (lastWorkload.viOriginalRate > 0) ? (1000000 / lastWorkload.viOriginalRate) : 0;
-                const int64_t setupTimeMicro = workloadTimer.elapsedMicroseconds();
+                const int64_t setupTimeMicro = workloadTimer.elapsedMicroseconds() - presentWaitMicro;
                 const int64_t adjustedTimeWindowMicro = originalTimeMicro - setupTimeMicro;
                 const int64_t maxTimePerFrameMicro = adjustedTimeWindowMicro / displayFrames;
                 bool skippedFrames = false;
@@ -1817,7 +1836,7 @@ namespace RT64 {
                 for (uint32_t frame = 0; (frame < displayFrames) && !skipWorkloadNow; frame++) {
                     // Evaluate if this frame should be skipped. Measure the current time and compare it to what frame is estimated should be have been rendered by now.
                     if ((frame > 0) && (originalTimeMicro > 0)) {
-                        const int64_t currentTimeMicro = workloadTimer.elapsedMicroseconds() - setupTimeMicro;
+                        const int64_t currentTimeMicro = workloadTimer.elapsedMicroseconds() - presentWaitMicro - setupTimeMicro;
                         const int64_t expectedTimeMicro = frame * maxTimePerFrameMicro;
                         const int64_t measuredFrameMicro = renderTimeTotalMicro / framesRendered;
                         if ((currentTimeMicro > expectedTimeMicro) || ((currentTimeMicro + measuredFrameMicro) > adjustedTimeWindowMicro)) {
@@ -1872,7 +1891,7 @@ namespace RT64 {
                                 // Wait until the target has finished presenting if the alternate frame counter (used by the present queue) is making use of this target.
                                 const uint32_t prevTargetIndex = targetSlot + ((prevFrameCounters.available - 1 - targetSlot) / targetSlots) * targetSlots;
                                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
-                                ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+                                waitForPresents(interpolatedLock, [&]() {
                                     frameReduction = frameReduction || (!workloadConfig.presentsPlanned && (prevFrameCounters.presented <= prevTargetIndex));
 #                               if RT64_GAME_FRAME_WORKLOADS
                                     // Only while a present holds them (InterpolatedFrameCounters::inUse).
