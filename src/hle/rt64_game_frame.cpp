@@ -3,8 +3,10 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cfloat>
 #include <limits>
 
@@ -880,6 +882,93 @@ namespace RT64 {
 #endif
 
 #if RT64_INTERPOLATE_RECT_SCROLLS
+    // The rects matchRectScrolls pairs, of this frame and the frame before, in groups of one key each (a hash of what it
+    // compares of their tiles), each frame's rects in the order they were drawn. Rects of two groups never have the same
+    // tiles, so a search for a rect with another's tiles only has to look through that one's group, and finds the same
+    // rects in the same order as one through them all. Looking through them all took 165 ms of every second on a desktop
+    // CPU, and up to 13 ms a frame, as Mario Party's Memory Match opens with 300 rects a frame, and takes 35 ms this way
+    // (n64hub/mario-party-trinity-recomp#1105).
+    struct RectGroups {
+        struct Span {
+            const uint32_t *first;
+            const uint32_t *last;
+
+            const uint32_t *begin() const {
+                return first;
+            }
+
+            const uint32_t *end() const {
+                return last;
+            }
+
+            size_t size() const {
+                return size_t(last - first);
+            }
+        };
+
+        struct Group {
+            uint32_t cur;
+            uint32_t prev;
+            uint32_t end;
+        };
+
+        // This frame's rects first in the keys and in groupOf, then the frame before's.
+        std::vector<std::pair<uint64_t, uint32_t>> keys;
+        std::vector<uint32_t> groupOf;
+        std::vector<uint32_t> members;
+        std::vector<Group> groups;
+        size_t curCount = 0;
+        bool built = false;
+
+        template<typename CurKey, typename PrevKey>
+        void build(size_t curSize, size_t prevSize, CurKey curKey, PrevKey prevKey) {
+            curCount = curSize;
+            keys.clear();
+            for (size_t r = 0; r < curSize; r++) {
+                keys.emplace_back(curKey(r), uint32_t(r));
+            }
+
+            for (size_t j = 0; j < prevSize; j++) {
+                keys.emplace_back(prevKey(j), uint32_t(curSize + j));
+            }
+
+            std::sort(keys.begin(), keys.end());
+            groupOf.resize(keys.size());
+            members.resize(keys.size());
+            groups.clear();
+            for (size_t k = 0; k < keys.size(); k++) {
+                const bool prev = (keys[k].second >= curSize);
+                if ((k == 0) || (keys[k].first != keys[k - 1].first)) {
+                    groups.push_back({ uint32_t(k), uint32_t(k), uint32_t(k) });
+                }
+
+                Group &group = groups.back();
+                group.prev += prev ? 0 : 1;
+                group.end++;
+                groupOf[keys[k].second] = uint32_t(groups.size() - 1);
+                members[k] = prev ? uint32_t(keys[k].second - curSize) : keys[k].second;
+            }
+
+            built = true;
+        }
+
+        Span curIn(uint32_t group) const {
+            return { members.data() + groups[group].cur, members.data() + groups[group].prev };
+        }
+
+        Span prevIn(uint32_t group) const {
+            return { members.data() + groups[group].prev, members.data() + groups[group].end };
+        }
+
+        uint32_t ofCur(size_t r) const {
+            return groupOf[r];
+        }
+
+        uint32_t ofPrev(size_t j) const {
+            return groupOf[curCount + j];
+        }
+    };
+
     // A rectangle (a texrect, drawn without a viewport) is never paired with one of the game frame before, so a
     // texture the game scrolls inside a rect that stays put (a horizon panorama that turns with the camera, a sky or a
     // menu's backdrop) steps once a game frame, and so does a rect the game moves (the same panorama as the camera
@@ -1162,6 +1251,111 @@ namespace RT64 {
             return true;
         };
 
+        // The key of a rect's tiles, for the groups of rects that can be the same to sameTilesIn() with the same two flags:
+        // a hash of every field it compares one by one, so two rects it calls the same have the same key. What it compares
+        // otherwise is left out, for it to decide: the pair key, which a tile that isn't valid shares with any, and, with
+        // fromTileStart, how each tile's start moved beside the first's. A 0 and a -0 compare the same and hash apart, so a
+        // key takes both as 0. A field sameTilesIn() comes to compare can be left out here at the cost of a longer search,
+        // but one it stops comparing, or compares more loosely, has to go from here too.
+        auto tilesKey = [&](const DrawCall &call, const DrawData &data, bool fromTileStart, bool anyTexels) {
+            thread_local std::vector<uint32_t> words;
+            auto addFloat = [&](float value) {
+                const float plain = (value == 0.0f) ? 0.0f : value;
+                uint32_t bits;
+                memcpy(&bits, &plain, sizeof(bits));
+                words.push_back(bits);
+            };
+
+            auto addLong = [&](uint64_t value) {
+                words.push_back(uint32_t(value));
+                words.push_back(uint32_t(value >> 32));
+            };
+
+            words.clear();
+            words.push_back(call.tileCount);
+            if (untextured) {
+                words.insert(words.end(), { uint32_t(call.colorCombiner.L), uint32_t(call.colorCombiner.H), uint32_t(call.otherMode.L), uint32_t(call.otherMode.H), uint32_t(call.fillColor) });
+                for (const hlslpp::float4 &color : { call.rdpParams.primColor, call.rdpParams.envColor }) {
+                    addFloat(color.x);
+                    addFloat(color.y);
+                    addFloat(color.z);
+                    addFloat(color.w);
+                }
+
+                return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+            }
+
+            // One whose tiles aren't all there is the same as none.
+            const size_t end = size_t(call.tileIndex) + call.tileCount;
+            const bool tilesThere = (end <= data.callTiles.size()) && (end <= data.rdpTiles.size());
+            const uint32_t textLUT = call.otherMode.textLUT();
+            words.push_back(textLUT);
+            for (uint32_t t = 0; (t < call.tileCount) && tilesThere; t++) {
+                const DrawCallTile &callTile = data.callTiles[call.tileIndex + t];
+                const interop::RDPTile &tile = data.rdpTiles[call.tileIndex + t];
+                const int masks = sampledMask(tile.masks, tile.cms, tile.uls, tile.lrs);
+                const int maskt = sampledMask(tile.maskt, tile.cmt, tile.ult, tile.lrt);
+                if (!anyTexels) {
+                    words.push_back(callTile.tileCopyUsed ? 1 : 0);
+                    addLong(callTile.tileCopyUsed ? callTile.tileCopySource : ((callTile.sampledHash != 0) ? callTile.sampledHash : callTile.tmemHashOrID));
+                }
+
+                words.insert(words.end(), { uint32_t(tile.fmt), uint32_t(tile.siz), uint32_t(((tile.siz == G_IM_SIZ_4b) && (textLUT != G_TT_NONE)) ? tile.palette : 0),
+                    uint32_t(masks), uint32_t(maskt), uint32_t(sampledAddressing(tile.cms, masks)), uint32_t(sampledAddressing(tile.cmt, maskt)) });
+                addFloat(tile.shifts);
+                addFloat(tile.shiftt);
+                if (fromTileStart) {
+                    addFloat(tile.lrs - tile.uls);
+                    addFloat(tile.lrt - tile.ult);
+                }
+                else {
+                    addFloat(tile.uls);
+                    addFloat(tile.ult);
+                    addFloat(tile.lrs);
+                    addFloat(tile.lrt);
+                }
+            }
+
+            return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+        };
+
+        // The groups for each pair of sameTilesIn()'s flags, made when a pass first asks for them.
+        thread_local std::array<RectGroups, 4> rectGroups;
+        for (RectGroups &groups : rectGroups) {
+            groups.built = false;
+        }
+
+        auto groupsBy = [&](bool fromTileStart, bool anyTexels) -> const RectGroups & {
+            RectGroups &groups = rectGroups[(fromTileStart ? 1 : 0) + (anyTexels ? 2 : 0)];
+            if (!groups.built) {
+                groups.build(curRects.size(), prevRects.size(), [&](size_t r) {
+                    return tilesKey(*curRects[r].call, curData, fromTileStart, anyTexels);
+                }, [&](size_t j) {
+                    return tilesKey(*prevRects[j].call, prevData, fromTileStart, anyTexels);
+                });
+            }
+
+            return groups;
+        };
+
+        // The only rects that can have the same tiles (sameTilesIn() with the same flags) as this frame's rect r, of the
+        // frame before (prevLike) and of this one, r among them (curLike), and those of this frame that can have the same
+        // as the frame before's rect j (curLikePrev), each in the order they were drawn.
+        auto prevLike = [&](size_t r, bool fromTileStart = false, bool anyTexels = false) {
+            const RectGroups &groups = groupsBy(fromTileStart, anyTexels);
+            return groups.prevIn(groups.ofCur(r));
+        };
+
+        auto curLike = [&](size_t r) {
+            const RectGroups &groups = groupsBy(false, false);
+            return groups.curIn(groups.ofCur(r));
+        };
+
+        auto curLikePrev = [&](size_t j, bool fromTileStart = false, bool anyTexels = false) {
+            const RectGroups &groups = groupsBy(fromTileStart, anyTexels);
+            return groups.curIn(groups.ofPrev(j));
+        };
+
         auto sameTiles = [&](const DrawCall &a, const DrawCall &b) {
             return sameTilesIn(a, curData, b, prevData);
         };
@@ -1215,20 +1409,20 @@ namespace RT64 {
         // few textures at a dozen sizes) are each the only one of their size in a frame: a sparkle paired with another
         // of its size 20 to 36 pixels away, and the frames between slid it across the picture. The passes after pair
         // each with itself at its size in the frame before.
-        auto onlyOneFar = [&](const RectCall &ra, size_t j) {
-            const DrawCall &a = *ra.call;
+        auto onlyOneFar = [&](size_t r, size_t j) {
+            const DrawCall &a = *curRects[r].call;
             const DrawCall &b = *prevRects[j].call;
             const int32_t side = std::max(a.gameRect.lrx - a.gameRect.ulx, a.gameRect.lry - a.gameRect.uly) * 4;
             if (untextured || (abs(b.gameRect.ulx - a.gameRect.ulx) >= side) || (abs(b.gameRect.uly - a.gameRect.uly) >= side) || !withinHalfScissor(a, b) || !sameTextures(a, b)) {
                 return false;
             }
-            for (size_t k = 0; k < prevRects.size(); k++) {
+            for (size_t k : prevLike(r)) {
                 if ((k != j) && sameTiles(a, *prevRects[k].call)) {
                     return false;
                 }
             }
-            for (const RectCall &c : curRects) {
-                if ((&c != &ra) && sameTiles(*c.call, b)) {
+            for (size_t c : curLikePrev(j)) {
+                if ((c != r) && sameTiles(*curRects[c].call, b)) {
                     return false;
                 }
             }
@@ -1563,14 +1757,14 @@ namespace RT64 {
                 return false;
             }
 
-            for (size_t j = 0; j < prevRects.size(); j++) {
+            for (size_t j : prevLike(c)) {
                 const DrawCall &o = *prevRects[j].call;
                 if ((j != p) && (!sameCount || (j + 1 == p) || (j == p + 1)) && ((moveOf(a, o) * 4) <= move) && movedLess(a, o) && sameLook(a, o) && sameCorners(curRects[c], prevRects[j], true)) {
                     return true;
                 }
             }
 
-            for (size_t k = 0; k < curRects.size(); k++) {
+            for (size_t k : curLikePrev(p)) {
                 const DrawCall &o = *curRects[k].call;
                 if ((k != c) && (!sameCount || (k + 1 == c) || (k == c + 1)) && ((moveOf(o, b) * 4) <= move) && movedLess(o, b) && sameLook(o, b) && sameCorners(curRects[k], prevRects[p], true)) {
                     return true;
@@ -1905,8 +2099,11 @@ namespace RT64 {
                 // drew the same things in the same places in another order (two sprites swapped in the list), and it
                 // pairs by place, as one with no own does.
                 bool ownStayed = false;
-                for (size_t c = 0; (c < curRects.size()) && !ownStayed; c++) {
-                    ownStayed = (c != r) && sameRect(*curRects[c].call, ownCall);
+                for (size_t c : curLikePrev(own)) {
+                    if ((c != r) && sameRect(*curRects[c].call, ownCall)) {
+                        ownStayed = true;
+                        break;
+                    }
                 }
 
                 if (!ownStayed) {
@@ -1914,8 +2111,11 @@ namespace RT64 {
                 }
             }
 
-            for (size_t i = 0; i < prevRects.size(); i++) {
-                const size_t j = (searchStart + i) % prevRects.size();
+            // From searchStart on, and round to those before it.
+            const RectGroups::Span like = prevLike(r);
+            const size_t from = size_t(std::lower_bound(like.begin(), like.end(), uint32_t(searchStart % std::max(prevRects.size(), size_t(1)))) - like.begin());
+            for (size_t i = 0; i < like.size(); i++) {
+                const size_t j = like.begin()[(from + i) % like.size()];
                 if (!prevUsed[j] && sameRect(*curRects[r].call, *prevRects[j].call)) {
                     curFound[r] = j;
                     prevUsed[j] = true;
@@ -1961,7 +2161,7 @@ namespace RT64 {
 
             if (curRounded[c] < 0) {
                 curRounded[c] = INT32_MAX;
-                for (size_t k = 0; k < prevRects.size(); k++) {
+                for (size_t k : prevLike(c)) {
                     const int32_t distance = farthestMove(a, *prevRects[k].call);
                     if ((distance < curRounded[c]) && roundedAlike(c, k)) {
                         curRounded[c] = distance;
@@ -1971,7 +2171,7 @@ namespace RT64 {
 
             if (prevRounded[j] < 0) {
                 prevRounded[j] = INT32_MAX;
-                for (size_t k = 0; k < curRects.size(); k++) {
+                for (size_t k : curLikePrev(j)) {
                     const int32_t distance = farthestMove(*curRects[k].call, *prevRects[j].call);
                     if ((distance < prevRounded[j]) && roundedAlike(k, j)) {
                         prevRounded[j] = distance;
@@ -2050,7 +2250,7 @@ namespace RT64 {
 
                 curGrouped[r] = true;
                 groupPrev.clear();
-                for (size_t j = 0; j < prevRects.size(); j++) {
+                for (size_t j : prevLike(r)) {
                     if (!prevUsed[j] && sameTextures(*curRects[r].call, *prevRects[j].call)) {
                         groupPrev.push_back(j);
                     }
@@ -2063,8 +2263,8 @@ namespace RT64 {
                 const DrawCall &model = *prevRects[groupPrev[0]].call;
                 groupCur.clear();
                 groupCur.push_back(r);
-                for (size_t c = r + 1; c < curRects.size(); c++) {
-                    if (!curGrouped[c] && (curFound[c] == prevRects.size()) && !curInRow[c] && sameTextures(*curRects[c].call, model)) {
+                for (size_t c : curLikePrev(groupPrev[0])) {
+                    if ((c > r) && !curGrouped[c] && (curFound[c] == prevRects.size()) && !curInRow[c] && sameTextures(*curRects[c].call, model)) {
                         curGrouped[c] = true;
                         groupCur.push_back(c);
                     }
@@ -2317,7 +2517,7 @@ namespace RT64 {
             const size_t own = curOwn[r];
             if (own < prevRects.size()) {
                 const DrawCall &ownCall = *prevRects[own].call;
-                if (!prevUsed[own] && ((movedLess(curCall, ownCall) && sameTextures(curCall, ownCall)) || onlyOneFar(curRects[r], own) || movedWithRun(r))) {
+                if (!prevUsed[own] && ((movedLess(curCall, ownCall) && sameTextures(curCall, ownCall)) || onlyOneFar(r, own) || movedWithRun(r))) {
                     curFound[r] = own;
                     prevUsed[own] = true;
                 }
@@ -2330,7 +2530,7 @@ namespace RT64 {
             // new at the window's top beside one cut there, took the cut one's own for the new one, and shook the cut
             // one on its leaves. Nor one that is another rect rounded to this one's size (roundedNearer).
             int32_t nearest = INT32_MAX;
-            for (size_t j = 0; j < prevRects.size(); j++) {
+            for (size_t j : prevLike(r)) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 if (prevUsed[j] || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || !movedLess(curCall, prevCall) || !sameTextures(curCall, prevCall)) {
                     continue;
@@ -2344,9 +2544,12 @@ namespace RT64 {
             }
 
             // None near: the one look-alike of a rect no other shares, farther (onlyOneFar).
-            for (size_t j = 0; (j < prevRects.size()) && (curFound[r] == prevRects.size()); j++) {
-                if (!prevUsed[j] && onlyOneFar(curRects[r], j)) {
-                    curFound[r] = j;
+            if (curFound[r] == prevRects.size()) {
+                for (size_t j : prevLike(r)) {
+                    if (!prevUsed[j] && onlyOneFar(r, j)) {
+                        curFound[r] = j;
+                        break;
+                    }
                 }
             }
 
@@ -2359,7 +2562,7 @@ namespace RT64 {
                 const DrawCall &foundCall = *prevRects[curFound[r]].call;
                 const int32_t shorter = std::min(curCall.gameRect.lrx - curCall.gameRect.ulx, curCall.gameRect.lry - curCall.gameRect.uly);
                 if ((abs(foundCall.gameRect.ulx - curCall.gameRect.ulx) >= shorter) || (abs(foundCall.gameRect.uly - curCall.gameRect.uly) >= shorter)) {
-                    for (size_t j = 0; j < prevRects.size(); j++) {
+                    for (size_t j : prevLike(r)) {
                         const DrawCall &prevCall = *prevRects[j].call;
                         const int32_t distance = abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) + abs(prevCall.gameRect.uly - curCall.gameRect.uly);
                         if ((distance < nearest) && !sameSize(curCall, prevCall) && sameLook(curCall, prevCall) && sameCorners(curRects[r], prevRects[j], true)) {
@@ -2391,7 +2594,7 @@ namespace RT64 {
         auto nearAlike = [&](size_t r) {
             const DrawCall &a = *curRects[r].call;
             NearAlike alike;
-            for (size_t n = 0; n < curRects.size(); n++) {
+            for (size_t n : curLike(r)) {
                 if ((n == r) || (curFound[n] >= prevRects.size())) {
                     continue;
                 }
@@ -2464,7 +2667,7 @@ namespace RT64 {
             const NearAlike alike = nearAlike(r);
             const bool ownAlike = (curOwn[r] < prevRects.size()) && edgeAlike(r, curOwn[r], alike);
             int32_t nearest = INT32_MAX;
-            for (size_t j = 0; j < prevRects.size(); j++) {
+            for (size_t j : prevLike(r)) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 if ((ownAlike && (j != curOwn[r])) || !edgeAlike(r, j, alike) || ((prevOwner[j] < curRects.size()) && (prevOwner[j] != r)) || prevUsed[j] ||
                     sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
@@ -2498,7 +2701,7 @@ namespace RT64 {
 
             const DrawCall &curCall = *curRects[r].call;
             int32_t nearest = INT32_MAX, nearX = 0, nearY = 0;
-            for (size_t k = 0; k < curRects.size(); k++) {
+            for (size_t k : curLike(r)) {
                 if ((k == r) || (curFound[k] >= prevRects.size())) {
                     continue;
                 }
@@ -2520,7 +2723,7 @@ namespace RT64 {
 
             const int32_t alikeBy = std::max(std::max(side * 3 / 8, (abs(nearX) + abs(nearY)) / 4), 8);
             int32_t least = INT32_MAX;
-            for (size_t j = 0; j < prevRects.size(); j++) {
+            for (size_t j : prevLike(r)) {
                 const DrawCall &prevCall = *prevRects[j].call;
                 if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameSize(curCall, prevCall) || !sameLook(curCall, prevCall) ||
                     !withinHalfScissor(curCall, prevCall) || !sameCorners(curRects[r], prevRects[j], true))
@@ -2577,8 +2780,8 @@ namespace RT64 {
         // frame with those tiles, at any scale. Mario Party 3's Mario's Puzzle Party flies four Lakitus in, growing, each
         // with a cloud, a box and a digit on it: the digit, 5 to 20 pixels tall, moves up to 2.3 times its height a game
         // frame, went unpaired, and shook in its box while the rest slid (n64hub/mario-party-trinity-recomp#895).
-        auto onlyOneFarAtScale = [&](const RectCall &ra, size_t j) {
-            const DrawCall &a = *ra.call;
+        auto onlyOneFarAtScale = [&](size_t r, size_t j) {
+            const DrawCall &a = *curRects[r].call;
             const DrawCall &b = *prevRects[j].call;
             if ((a.tileCount == 0) || (a.tileIndex >= curData.callTiles.size()) || (curData.callTiles[a.tileIndex].loadTile.pairKey == 0) ||
                 !centreMovedLess(a, b, 4) || !sameTiles(a, b))
@@ -2586,14 +2789,14 @@ namespace RT64 {
                 return false;
             }
 
-            for (size_t k = 0; k < prevRects.size(); k++) {
+            for (size_t k : prevLike(r)) {
                 if ((k != j) && sameTiles(a, *prevRects[k].call)) {
                     return false;
                 }
             }
 
-            for (const RectCall &c : curRects) {
-                if ((&c != &ra) && sameTiles(*c.call, b)) {
+            for (size_t c : curLikePrev(j)) {
+                if ((c != r) && sameTiles(*curRects[c].call, b)) {
                     return false;
                 }
             }
@@ -2615,11 +2818,11 @@ namespace RT64 {
 
                 const DrawCall &curCall = *curRects[r].call;
                 int32_t nearest = INT32_MAX;
-                for (size_t j = 0; j < prevRects.size(); j++) {
+                for (size_t j : prevLike(r, fromTileStart)) {
                     const DrawCall &prevCall = *prevRects[j].call;
                     const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
                     if (((curOwn[r] < prevRects.size()) && (j != curOwn[r])) || prevUsed[j] || sameScale ||
-                        (!centreMovedLess(curCall, prevCall) && !onlyOneFarAtScale(curRects[r], j)) ||
+                        (!centreMovedLess(curCall, prevCall) && !onlyOneFarAtScale(r, j)) ||
                         !sameTilesIn(curCall, curData, prevCall, prevData, fromTileStart) || !sameCorners(curRects[r], prevRects[j], false, true, cutToo))
                     {
                         continue;
@@ -2772,7 +2975,7 @@ namespace RT64 {
                     const int32_t uly = there.uly + int32_t(int64_t(a.uly - here.uly) * thereY / hereY);
                     const int32_t lry = there.uly + int32_t(int64_t(a.lry - here.uly) * thereY / hereY);
                     int32_t nearest = INT32_MAX;
-                    for (size_t j = 0; j < prevRects.size(); j++) {
+                    for (size_t j : prevLike(r, true, anyTexels != 0)) {
                         const DrawCall &prevCall = *prevRects[j].call;
                         const FixedRect &b = prevCall.rect;
                         const int32_t offUlx = abs(b.ulx - ulx), offUly = abs(b.uly - uly), offLrx = abs(b.lrx - lrx), offLry = abs(b.lry - lry);
@@ -2952,7 +3155,7 @@ namespace RT64 {
                     }
 
                     const DrawCall &curCall = *curRects[r].call;
-                    for (size_t j = 0; j < prevRects.size(); j++) {
+                    for (size_t j : prevLike(r)) {
                         const DrawCall &prevCall = *prevRects[j].call;
                         if (prevUsed[j] || sameSize(curCall, prevCall) || !sameTiles(curCall, prevCall) || !edgesFrame(curCall, prevCall)) {
                             continue;
@@ -3236,7 +3439,7 @@ namespace RT64 {
                 }
 
                 size_t looks = 0;
-                for (size_t k = 0; (k < prevRects.size()) && (looks < 2); k++) {
+                for (size_t k : prevLike(r)) {
                     looks += sameLook(*curRects[r].call, *prevRects[k].call) ? 1 : 0;
                 }
 
@@ -3315,10 +3518,13 @@ namespace RT64 {
 
             size_t next = prevRects.size();
             bool alone = true;
-            for (size_t j = 0; (j < prevRects.size()) && alone; j++) {
+            for (size_t j : prevLike(r, false, true)) {
                 if (setUpAlike(curCall, curData, *prevRects[j].call, prevData)) {
                     alone = (next == prevRects.size());
                     next = j;
+                    if (!alone) {
+                        break;
+                    }
                 }
             }
 
@@ -3334,8 +3540,11 @@ namespace RT64 {
                 continue;
             }
 
-            for (size_t c = 0; (c < curRects.size()) && alone; c++) {
-                alone = (c == r) || !setUpAlike(*curRects[c].call, curData, prevCall, prevData);
+            for (size_t c : curLikePrev(next, false, true)) {
+                if ((c != r) && setUpAlike(*curRects[c].call, curData, prevCall, prevData)) {
+                    alone = false;
+                    break;
+                }
             }
 
             if (!alone) {
@@ -3387,6 +3596,15 @@ namespace RT64 {
                 return false;
             }
 
+            // Neither in one column nor in one row, as most pairs are.
+            const FixedRect &cg = c.gameRect;
+            const FixedRect &pg = p.gameRect;
+            const bool sameRows = (cg.uly == pg.uly) && (cg.lry == pg.lry);
+            const bool sameColumns = (cg.ulx == pg.ulx) && (cg.lrx == pg.lrx);
+            if (!sameRows && !sameColumns) {
+                return false;
+            }
+
             for (size_t t = 0; (t < std::min(c.tileCount, p.tileCount)) && (c.tileIndex + t < curData.callTiles.size()) && (p.tileIndex + t < prevData.callTiles.size()); t++) {
                 if (!samePairKey(curData.callTiles[c.tileIndex + t], prevData.callTiles[p.tileIndex + t])) {
                     return false;
@@ -3418,12 +3636,10 @@ namespace RT64 {
                 return inside && ((abs(hiSame ? (plr - clr) : (pul - cul)) * 4) < length);
             };
 
-            const FixedRect &cg = c.gameRect;
-            const FixedRect &pg = p.gameRect;
             const FixedRect &cb = c.rect, &pb = p.rect;
-            const bool column = (cg.uly == pg.uly) && (cg.lry == pg.lry) && (fabsf(cs[1] - ps[1]) <= 0.25f) && (fabsf(cs[3] - ps[3]) <= 0.25f) &&
+            const bool column = sameRows && (fabsf(cs[1] - ps[1]) <= 0.25f) && (fabsf(cs[3] - ps[3]) <= 0.25f) &&
                 alongIs(0, cb.ulx, cb.lrx, pb.ulx, pb.lrx);
-            const bool row = (cg.ulx == pg.ulx) && (cg.lrx == pg.lrx) && (fabsf(cs[0] - ps[0]) <= 0.25f) && (fabsf(cs[2] - ps[2]) <= 0.25f) &&
+            const bool row = sameColumns && (fabsf(cs[0] - ps[0]) <= 0.25f) && (fabsf(cs[2] - ps[2]) <= 0.25f) &&
                 alongIs(1, cb.uly, cb.lry, pb.uly, pb.lry);
             return column || row;
         };
@@ -3589,8 +3805,13 @@ namespace RT64 {
             const bool movedHalf = (abs(prevCall.gameRect.ulx - curCall.gameRect.ulx) * 2 >= (curCall.gameRect.lrx - curCall.gameRect.ulx));
             const bool another = jumped && (prevCall.gameRect.uly == curCall.gameRect.uly) && (!sameSize(curCall, prevCall) || movedHalf);
             bool shared = false;
-            for (size_t k = 0; (k < prevRects.size()) && another && !shared; k++) {
-                shared = (k != found) && sameLook(curCall, *prevRects[k].call);
+            if (another) {
+                for (size_t k : prevLike(r)) {
+                    if ((k != found) && sameLook(curCall, *prevRects[k].call)) {
+                        shared = true;
+                        break;
+                    }
+                }
             }
 
             if (shared) {
@@ -3794,6 +4015,10 @@ namespace RT64 {
 
                 const FixedRect &rg = r.gameRect;
                 const FixedRect &qg = q.gameRect;
+                if (((rg.ulx != qg.ulx) || (rg.lrx != qg.lrx)) && ((rg.uly != qg.uly) || (rg.lry != qg.lry))) {
+                    return 0;
+                }
+
                 const TcSpan rt = tcSpan(rr);
                 const TcSpan qt = tcSpan(qr);
                 if ((rg.ulx == qg.ulx) && (rg.lrx == qg.lrx) && closeTo(rt.s0, qt.s0) && closeTo(rt.s1, qt.s1)) {
@@ -3878,8 +4103,8 @@ namespace RT64 {
                     };
 
                     for (size_t q = 0; q < curRects.size(); q++) {
-                        const int side = (q == r) ? 0 : meets(curRects[r], curRects[q]);
-                        if ((side == 0) || !hasMove(q)) {
+                        const int side = ((q == r) || !hasMove(q)) ? 0 : meets(curRects[r], curRects[q]);
+                        if (side == 0) {
                             continue;
                         }
 
