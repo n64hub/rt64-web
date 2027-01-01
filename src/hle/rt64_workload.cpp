@@ -13,7 +13,6 @@ namespace RT64 {
 
     // Workload
 
-#if defined(__EMSCRIPTEN__)
     // Shrinks a vector a workload refills whenever it holds more than twice what the workload's last use of it needed,
     // and some to spare.
     template<typename T>
@@ -30,7 +29,8 @@ namespace RT64 {
         // images a frame, each a pair of its own, with a varying number of projections and calls in each, ratchets
         // every index up to the most any frame put there: Mario Tennis' page grew its fixed heap about 1 MB a second
         // that way, mostly in vectors of game calls, until it ran out 5 minutes into a play. Each is trimmed to about
-        // what the slot's last use needed instead, which held that page's heap flat from its third minute.
+        // what the slot's last use needed instead, which held that page's heap flat from its third minute. A desktop
+        // build has 64 slots, so it kept the busiest frame ever drawn 64 times over.
         const size_t pairsUsed = std::min<size_t>(fbPairCount, fbPairs.size());
         for (size_t i = 0; i < fbPairs.size(); i++) {
             FramebufferPair &fbPair = fbPairs[i];
@@ -46,11 +46,41 @@ namespace RT64 {
 
         trimVector(fbPairs, std::max<size_t>(pairsUsed, 1), 4);
     }
+
+#if !defined(__EMSCRIPTEN__)
+    void Workload::trimDrawData() {
+        // The same for the lists a slot's vertices, triangles and tiles are written to, which clear() leaves as large as
+        // the busiest frame the slot ever held. Called before they are reset, while each still has its last use's size.
+        const auto trim = [](auto &...vectors) {
+            (trimVector(vectors, vectors.size(), 64), ...);
+        };
+
+        trim(drawData.posFloats, drawData.velFloats, drawData.tcFloats, drawData.tcVelFloats, drawData.normColBytes,
+            drawData.viewProjIndices, drawData.worldIndices, drawData.fogIndices, drawData.lightIndices,
+            drawData.lightCounts, drawData.lookAtIndices, drawData.faceIndices, drawData.modifyPosUints,
+            drawData.posTransformed, drawData.posScreen, drawData.triPosFloats, drawData.triTcFloats,
+            drawData.triColorFloats);
+        trim(drawData.rdpParams, drawData.extraParams, drawData.renderParams, drawData.rdpTiles, drawData.lerpRdpTiles,
+            drawData.gpuTiles, drawData.callTiles, drawData.loadOperations);
+        trim(drawData.worldTransforms, drawData.prevWorldTransforms, drawData.invTWorldTransforms,
+            drawData.lerpWorldTransforms);
+
+        // And the RAM of its framebuffers, which FramebufferStorage only ever makes larger.
+        trimVector(fbStorage.rdramData, fbStorage.rdramUsed, 4096);
+    }
 #endif
 
     void Workload::reset() {
 #   if defined(__EMSCRIPTEN__)
         trimFramebufferPairs();
+#   else
+        // One use in 8: a slot is handed a heavy list and a light one in turn, and trimmed after each it would make the
+        // same vectors anew every time.
+        trimUses++;
+        if ((trimUses % 8) == 0) {
+            trimFramebufferPairs();
+            trimDrawData();
+        }
 #   endif
         submissionFrame = 0;
         fbPairCount = 0;
