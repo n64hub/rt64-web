@@ -279,7 +279,7 @@ namespace RT64 {
                     // and Firefox stopped on a call through the freed texture's wrapper.
                     if (!shownAgain && ((frameCounters.count == 1) || (!usingMSAA && (frameCounters.count > 1)))) {
                         lockedWorkloadMutex = true;
-                        ext.sharedResources->lockWorkloadsForPresent();
+                        ext.sharedResources->workloadMutex.lock();
                     }
 
                     framesToPresent = shownAgain ? 0 : frameCounters.count;
@@ -311,7 +311,7 @@ namespace RT64 {
                 }
                 else {
                     lockedWorkloadMutex = true;
-                    ext.sharedResources->lockWorkloadsForPresent();
+                    ext.sharedResources->workloadMutex.lock();
                 }
 
                 RenderTargetKey colorTargetKey(presentFb->addressStart, presentFb->width, presentFb->siz, Framebuffer::Type::Color);
@@ -353,7 +353,7 @@ namespace RT64 {
                 scratchFb.siz = present.screenVI.fbSiz();
 
                 lockedWorkloadMutex = true;
-                ext.sharedResources->lockWorkloadsForPresent();
+                ext.sharedResources->workloadMutex.lock();
 
                 RenderTargetKey colorTargetKey(fbAddress, scratchFb.width, scratchFb.siz, Framebuffer::Type::Color);
                 colorTarget = &targetManager.get(colorTargetKey, true);
@@ -501,22 +501,6 @@ namespace RT64 {
             framesAhead = 0;
         }
 
-        // Whether a present of a newer game frame than this one is queued, and drawn.
-        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
-        const auto newerFrame = [&]() {
-            const std::scoped_lock cursorLock(cursorMutex);
-            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
-                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
-                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
-                }
-            }
-
-            return NoNewer;
-        };
-
-        // The refresh this present of the game frame waited for, if it was planned.
-        Timestamp plannedRefresh;
-
         // Whether this game frame's last planned present is left out, the plan a refresh back.
         bool lastLeftOut = false;
         const auto leaveLastOut = [&]() {
@@ -535,6 +519,22 @@ namespace RT64 {
 
             ext.sharedResources->interpolatedCondition.notify_all();
         };
+
+        // Whether a present of a newer game frame than this one is queued, and drawn.
+        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
+        const auto newerFrame = [&]() {
+            const std::scoped_lock cursorLock(cursorMutex);
+            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
+                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
+                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
+                }
+            }
+
+            return NoNewer;
+        };
+
+        // The refresh this present of the game frame waited for, if it was planned.
+        Timestamp plannedRefresh;
 #   endif
 
         // Create the framebuffers if necessary.
@@ -548,13 +548,6 @@ namespace RT64 {
         }
         
         for (int32_t i = 0; i < framesToPresent; i++) {
-#       if !defined(__EMSCRIPTEN__)
-            if (lastLeftOut && (i == (plannedCount - 1))) {
-                endFrame();
-                break;
-            }
-#       endif
-
             uint32_t frameCountersNextPresented = 0;
             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
                 // Stall until the interpolated color target is available.
@@ -585,6 +578,11 @@ namespace RT64 {
                     // newer workload.
                     if (newestFrameFirst && (i > 0)) {
                         interpolatedLock.unlock();
+                        if (lastLeftOut && (i == (plannedCount - 1))) {
+                            endFrame();
+                            break;
+                        }
+
                         bool newerDue = true;
                         if (planned) {
                             // Its refresh, unless the frame's presents have fallen a whole period behind (a stall): then
