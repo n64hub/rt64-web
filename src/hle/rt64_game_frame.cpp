@@ -2694,6 +2694,108 @@ namespace RT64 {
             }
         };
 
+        // A small picture lying on one the game scales, scaled with it: a rect at another scale than one of the frame
+        // before, each of its edges there within two pixels (the game rounds them) of where the picture under its middle
+        // takes it. That picture is the rect paired at another scale drawn last before it there, with those that meet it
+        // (meetsAt), the strips it is drawn as. However far it moved, it is that one: the edges say so, where the passes
+        // above have only how far its middle moved against its own size to tell it by. So its texels may be others, the
+        // next picture of a sprite that is animated as it moves, but one with its own texels is taken first. The arrow in
+        // the corner of Mario Party 2's speech boxes, 3 to 10 pixels wide as a box opens, moves up to 35 pixels a game
+        // frame with that corner, and it went unpaired: the frames between drew the box halfway and its arrow already at
+        // its next place, outside the box.
+        auto pairRiding = [&]() {
+            bool anyScaled = false;
+            for (size_t r = 0; (r < curRects.size()) && !anyScaled; r++) {
+                anyScaled = curScaled[r];
+            }
+
+            // Those paired before this pass: a rect paired here is no part of a picture under another.
+            // The picture last looked up is kept, as what lies on one is most often drawn together.
+            thread_local std::vector<bool> under;
+            thread_local std::vector<bool> inPicture;
+            thread_local std::vector<size_t> strips;
+            under = curScaled;
+            inPicture.assign(curRects.size(), false);
+            strips.clear();
+            FixedRect here, there;
+            for (int anyTexels = 0; (anyTexels < 2) && anyScaled; anyTexels++) {
+                for (size_t r = 0; r < curRects.size(); r++) {
+                    if ((curFound[r] < prevRects.size()) || curInRow[r]) {
+                        continue;
+                    }
+
+                    const DrawCall &curCall = *curRects[r].call;
+                    const FixedRect &a = curCall.rect;
+                    const int32_t middleX = (a.ulx + a.lrx) / 2;
+                    const int32_t middleY = (a.uly + a.lry) / 2;
+                    size_t on = curRects.size();
+                    for (size_t c = r; (c > 0) && (on == curRects.size()); c--) {
+                        const FixedRect &b = curRects[c - 1].call->rect;
+                        if (under[c - 1] && (middleX >= b.ulx) && (middleX < b.lrx) && (middleY >= b.uly) && (middleY < b.lry)) {
+                            on = c - 1;
+                        }
+                    }
+
+                    if (on == curRects.size()) {
+                        continue;
+                    }
+
+                    if (!inPicture[on]) {
+                        inPicture.assign(curRects.size(), false);
+                        inPicture[on] = true;
+                        strips.assign(1, on);
+                        here = curRects[on].call->rect;
+                        there = prevRects[curFound[on]].call->rect;
+                        for (size_t n = 0; n < strips.size(); n++) {
+                            const FixedRect &strip = curRects[strips[n]].call->rect;
+                            for (size_t c = 0; c < curRects.size(); c++) {
+                                if (!under[c] || inPicture[c] || (meetsAt(strip, curRects[c].call->rect) == 0)) {
+                                    continue;
+                                }
+
+                                inPicture[c] = true;
+                                strips.push_back(c);
+                                here.merge(curRects[c].call->rect);
+                                there.merge(prevRects[curFound[c]].call->rect);
+                            }
+                        }
+                    }
+
+                    const int32_t hereX = here.lrx - here.ulx, hereY = here.lry - here.uly;
+                    const int32_t thereX = there.lrx - there.ulx, thereY = there.lry - there.uly;
+                    if ((hereX <= 0) || (hereY <= 0) || (thereX <= 0) || (thereY <= 0) || ((a.lrx - a.ulx) > hereX) || ((a.lry - a.uly) > hereY)) {
+                        continue;
+                    }
+
+                    const int32_t ulx = there.ulx + int32_t(int64_t(a.ulx - here.ulx) * thereX / hereX);
+                    const int32_t lrx = there.ulx + int32_t(int64_t(a.lrx - here.ulx) * thereX / hereX);
+                    const int32_t uly = there.uly + int32_t(int64_t(a.uly - here.uly) * thereY / hereY);
+                    const int32_t lry = there.uly + int32_t(int64_t(a.lry - here.uly) * thereY / hereY);
+                    int32_t nearest = INT32_MAX;
+                    for (size_t j = 0; j < prevRects.size(); j++) {
+                        const DrawCall &prevCall = *prevRects[j].call;
+                        const FixedRect &b = prevCall.rect;
+                        const int32_t offUlx = abs(b.ulx - ulx), offUly = abs(b.uly - uly), offLrx = abs(b.lrx - lrx), offLry = abs(b.lry - lry);
+                        const bool sameScale = (curCall.rectDsdx == prevCall.rectDsdx) && (curCall.rectDtdy == prevCall.rectDtdy);
+                        if (prevUsed[j] || sameScale || ((curOwn[r] < prevRects.size()) && (j != curOwn[r])) ||
+                            (std::max(std::max(offUlx, offUly), std::max(offLrx, offLry)) > 8) || ((offUlx + offUly + offLrx + offLry) >= nearest) ||
+                            !sameTilesIn(curCall, curData, prevCall, prevData, true, anyTexels != 0) || !sameCorners(curRects[r], prevRects[j], false, true))
+                        {
+                            continue;
+                        }
+
+                        nearest = offUlx + offUly + offLrx + offLry;
+                        curFound[r] = j;
+                    }
+
+                    if (curFound[r] < prevRects.size()) {
+                        prevUsed[curFound[r]] = true;
+                        curScaled[r] = true;
+                    }
+                }
+            }
+        };
+
         // First with each tile's window where it was, and the strips beside those. Then, of the rects left, from the
         // tile's start: the strips of one picture that hold nothing but its background are all alike from there. A strip
         // of Mario Party's speech box whose text had just gone took the box's empty top strip, 56 pixels above it, for
@@ -2702,13 +2804,14 @@ namespace RT64 {
         // one cut at the screen's edge in either frame, its corners there apart (cutToo). Mario Party 2 zooms the picture
         // behind Totem Pole Pound's winner, strips of 9 and 10 rows, and in the game frame the one at the top was first
         // cut there (3 to 13, then 0 to 7) it went unpaired: the frames between drew it at its new place while the strips
-        // under it moved up from 12 to 6, a black line between them.
+        // under it moved up from 12 to 6, a black line between them. Last, what lies on a picture paired so (pairRiding).
         if (!untextured) {
             pairAtScale(false, false);
             pairBeside();
             pairAtScale(true, false);
             pairAtScale(true, true);
             pairBeside();
+            pairRiding();
         }
 
         // Two rects paired at another scale that meet here along the whole of an edge (meetsAt), as the strips of one
