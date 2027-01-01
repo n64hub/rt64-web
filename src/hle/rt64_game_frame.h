@@ -8,6 +8,7 @@
 
 #include "preset/rt64_preset_scene.h"
 #include "render/rt64_buffer_uploader.h"
+#include "shared/rt64_rsp_viewport.h"
 
 #include "rt64_projection.h"
 #include "rt64_rigid_body.h"
@@ -118,16 +119,52 @@ namespace RT64 {
 
             // RT64_INTERPOLATE_SCISSORS: the scissors the workload's paired scenes draw under, each with how far from where
             // this frame has its edges the frame before had them, in a scissor's quarter pixels (left, top, right, bottom),
-            // and by a call's index, that move for a call under one that slid; empty past the last such call.
+            // and how far its left and right origins were, where its edges are placed by them; and by a call's index, that
+            // move for a call under one that slid; empty past the last such call. One placed by its origins has the shape
+            // (width over height) of the scissors of the framebuffer pair it was in the frame before, 0 for any other: the
+            // renderer fits a pair to 4:3 by it, and judges there whether such an edge slid, by where it is drawn.
+            struct ScissorShift {
+                std::array<int32_t, 4> edges = {};
+                int32_t leftOrigin = 0;
+                int32_t rightOrigin = 0;
+                float prevPairRatio = 0.0f;
+
+                // Whether they moved alike, whatever pair each was in.
+                bool operator==(const ScissorShift &other) const {
+                    return (edges == other.edges) && (leftOrigin == other.leftOrigin) && (rightOrigin == other.rightOrigin);
+                }
+
+                bool operator!=(const ScissorShift &other) const {
+                    return !(*this == other);
+                }
+            };
+
             struct ScissorMove {
                 FixedRect rect;
                 uint16_t leftOrigin = 0;
                 uint16_t rightOrigin = 0;
-                std::array<int32_t, 4> move = {};
+                ScissorShift move;
             };
 
             std::vector<ScissorMove> scenesScissors;
-            std::vector<std::array<int32_t, 4>> scissorMoves;
+            std::vector<ScissorShift> scissorMoves;
+
+            // And the viewports that slid with such a scissor, each with the one the frame before had in its place, and by a
+            // projection's transform index, that one for a projection through a viewport that slid; empty past the last such.
+            struct ViewportMove {
+                interop::RSPViewport cur;
+                interop::RSPViewport prev;
+                uint16_t origin = 0;
+                bool slid = false;
+            };
+
+            std::vector<ViewportMove> scenesViewports;
+            std::vector<ViewportMove> viewportMoves;
+
+            // The viewport the frame before had for a projection whose viewport slid, or null for any other.
+            const interop::RSPViewport *viewportBefore(uint32_t transformsIndex) const {
+                return ((transformsIndex < viewportMoves.size()) && viewportMoves[transformsIndex].slid) ? &viewportMoves[transformsIndex].prev : nullptr;
+            }
 
             // RT64_SKIP_CAMERA_CUTS: the calls of the workload's scenes whose camera was judged for a cut (isCameraCut())
             // and of those whose camera cut, and whether the workload cut to another shot, the scenes that cut drawing
