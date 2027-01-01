@@ -292,6 +292,44 @@ namespace RT64 {
         for (size_t s = 0; s < p.curFrame->orthographicScenes.size(); s++) {
             processScene(p, p.curFrame->orthographicScenes[s], s);
         }
+
+#   if RT64_INTERPOLATE_SCISSORS
+        // A viewport that slid (viewportMoves) is drawn between its two places. What it does to a vertex is a scale and an
+        // offset after the projection, so the difference from the game frame's own, which RSPProcessCS applies, goes into
+        // the matrix it takes with it, y down there and up here. The depth range stays the game frame's.
+        for (uint32_t w : p.curFrame->workloads) {
+            const GameFrameMap::WorkloadMap &workloadMap = p.curFrame->frameMap.workloads[w];
+            if ((p.prevFrame == nullptr) || !workloadMap.mapped) {
+                continue;
+            }
+
+            DrawData &drawData = p.workloadQueue->workloads[w].drawData;
+            for (uint32_t t = 0; t < workloadMap.viewportMoves.size(); t++) {
+                const interop::RSPViewport *before = workloadMap.viewportBefore(t);
+                if (before == nullptr) {
+                    continue;
+                }
+
+                const interop::RSPViewport &cur = drawData.rspViewports[t];
+                auto moveMatrix = [&](interop::float4x4 &matrix, float weight) {
+                    const float back = 1.0f - weight;
+                    const float curX = cur.scale.x, curY = cur.scale.y;
+                    const float scaleX = 1.0f + (float(before->scale.x) - curX) * back / curX;
+                    const float scaleY = 1.0f + (float(before->scale.y) - curY) * back / curY;
+                    const float offsetX = (float(before->translate.x) - float(cur.translate.x)) * back / curX;
+                    const float offsetY = -(float(before->translate.y) - float(cur.translate.y)) * back / curY;
+                    for (int r = 0; r < 4; r++) {
+                        const float wOut = matrix[r][3];
+                        matrix[r][0] = float(matrix[r][0]) * scaleX + wOut * offsetX;
+                        matrix[r][1] = float(matrix[r][1]) * scaleY + wOut * offsetY;
+                    }
+                };
+
+                moveMatrix(drawData.modViewProjTransforms[t], p.curFrameWeight);
+                moveMatrix(drawData.prevViewProjTransforms[t], p.prevFrameWeight);
+            }
+        }
+#   endif
     }
 
     void ProjectionProcessor::processScene(const ProcessParams &p, const GameScene &scene, size_t sceneIndex) {

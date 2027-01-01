@@ -9,6 +9,7 @@
 #include "common/rt64_emulator_configuration.h"
 #include "common/rt64_user_configuration.h"
 #include "hle/rt64_framebuffer_manager.h"
+#include "hle/rt64_game_frame.h"
 #include "hle/rt64_workload.h"
 #include "preset/rt64_preset_scene.h"
 #include "shared/rt64_frame_params.h"
@@ -173,7 +174,8 @@ namespace RT64 {
             RenderFramebufferStorage *fbStorage;
             const Workload *curWorkload;
             const std::vector<hlslpp::float4> *rectMoves = nullptr; // RT64_INTERPOLATE_RECT_SCROLLS (GameFrameMap::WorkloadMap).
-            const std::vector<std::array<int32_t, 4>> *scissorMoves = nullptr; // RT64_INTERPOLATE_SCISSORS (GameFrameMap::WorkloadMap).
+            const std::vector<GameFrameMap::WorkloadMap::ScissorShift> *scissorMoves = nullptr; // RT64_INTERPOLATE_SCISSORS (GameFrameMap::WorkloadMap).
+            const GameFrameMap::WorkloadMap *viewportMoves = nullptr; // RT64_INTERPOLATE_SCISSORS, for its viewportBefore().
             float curFrameWeight = 1.0f;
             uint32_t fbPairIndex;
             uint32_t fbWidth;

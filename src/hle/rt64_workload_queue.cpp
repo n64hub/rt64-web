@@ -825,7 +825,7 @@ namespace RT64 {
 #               if RT64_INTERPOLATE_SCISSORS
                     // And so does a call under a scissor that slid (scissorMoves), down to where the frame before had it.
                     if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped && !fbPair.viewportRect.isNull()) {
-                        const std::vector<std::array<int32_t, 4>> &scissorMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].scissorMoves;
+                        const std::vector<GameFrameMap::WorkloadMap::ScissorShift> &scissorMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].scissorMoves;
                         for (uint32_t p = 0; (p < fbPair.projectionCount) && !scissorMoves.empty(); p++) {
                             const Projection &proj = fbPair.projections[p];
                             if (!proj.usesViewport()) {
@@ -833,14 +833,20 @@ namespace RT64 {
                             }
 
                             const interop::RSPViewport &rspViewport = workload.drawData.rspViewports[proj.transformsIndex];
-                            const int32_t viewBottom = rspViewport.rect(&workload.drawData.viewportClipRatios[proj.transformsIndex * 4]).bottom(true);
+                            const int16_t *viewportClipRatios = &workload.drawData.viewportClipRatios[proj.transformsIndex * 4];
+                            const interop::RSPViewport *viewportBefore = curFrame.frameMap.workloads[curFrame.workloads[w]].viewportBefore(proj.transformsIndex);
+                            int32_t viewBottom = rspViewport.rect(viewportClipRatios).bottom(true);
+                            if (viewportBefore != nullptr) {
+                                viewBottom = std::max(viewBottom, viewportBefore->rect(viewportClipRatios).bottom(true));
+                            }
+
                             for (uint32_t d = 0; d < proj.gameCallCount; d++) {
                                 const DrawCall &call = proj.gameCalls[d].callDesc;
-                                if ((call.callIndex >= scissorMoves.size()) || (scissorMoves[call.callIndex][3] <= 0)) {
+                                if ((call.callIndex >= scissorMoves.size()) || (scissorMoves[call.callIndex].edges[3] <= 0)) {
                                     continue;
                                 }
 
-                                const FixedRect scissorBefore(0, 0, 0, call.scissorRect.lry + scissorMoves[call.callIndex][3]);
+                                const FixedRect scissorBefore(0, 0, 0, call.scissorRect.lry + scissorMoves[call.callIndex].edges[3]);
                                 nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, std::min(scissorBefore.bottom(true), viewBottom))));
                             }
                         }
@@ -1080,6 +1086,7 @@ namespace RT64 {
                     if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
                         drawParams.rectMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
                         drawParams.scissorMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].scissorMoves;
+                        drawParams.viewportMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]];
                         drawParams.curFrameWeight = curFrameWeight;
                     }
                     framebufferRenderer->addFramebuffer(drawParams);
