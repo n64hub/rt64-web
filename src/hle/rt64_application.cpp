@@ -973,6 +973,7 @@ namespace RT64 {
     // without a hang, even if Vulkan can't draw in a window Direct3D 12 has drawn in. Another driver version gets
     // Direct3D 12 again.
     static const int ReplacedDeviceLostForGoodSeconds = 60;
+    static const char *LostD3D12File = "rt64-d3d12-lost.txt";
 
     static std::string lostD3D12Record(const RenderDeviceDescription &description) {
         char driverVersion[32];
@@ -985,7 +986,7 @@ namespace RT64 {
             return;
         }
 
-        std::ofstream recordStream(userPaths.lostD3D12Path, std::ios_base::out);
+        std::ofstream recordStream(userPaths.dataPath / LostD3D12File, std::ios_base::out);
         recordStream << lostD3D12Record(description) << "\n";
     }
 
@@ -994,7 +995,7 @@ namespace RT64 {
             return false;
         }
 
-        std::ifstream recordStream(userPaths.lostD3D12Path, std::ios_base::in);
+        std::ifstream recordStream(userPaths.dataPath / LostD3D12File, std::ios_base::in);
         std::string record;
         return std::getline(recordStream, record) && (record == lostD3D12Record(description));
     }
