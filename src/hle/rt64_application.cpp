@@ -146,17 +146,17 @@ namespace RT64 {
         // Resolve the graphics API option in case it's automatic.
         chosenGraphicsAPI = UserConfiguration::resolveGraphicsAPI(userConfig.graphicsAPI);
 
-        // Direct3D 12 was left for Vulkan in this run (replaceLostDevice()).
-        if (d3d12Left && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12)) {
-            chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
-        }
-
 #   ifdef _WIN64
         // Windows can try falling back to the other API option in case of failure.
         const uint32_t CreationAttempts = (userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) ? 2 : 1;
 #   else
         const uint32_t CreationAttempts = 1;
 #   endif
+
+        // Direct3D 12 was left for Vulkan in this run (replaceLostDevice()).
+        if (d3d12Left && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12)) {
+            chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
+        }
 
 #   if defined(__EMSCRIPTEN__)
         // A page has one graphics API, WebGPU, whatever the configuration says. Its device belongs to the page's main thread,
