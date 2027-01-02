@@ -146,6 +146,11 @@ namespace RT64 {
         // Resolve the graphics API option in case it's automatic.
         chosenGraphicsAPI = UserConfiguration::resolveGraphicsAPI(userConfig.graphicsAPI);
 
+        // Direct3D 12 was left for Vulkan in this run (replaceLostDevice()).
+        if (d3d12Left && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12)) {
+            chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
+        }
+
 #   ifdef _WIN64
         // Windows can try falling back to the other API option in case of failure.
         const uint32_t CreationAttempts = (userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) ? 2 : 1;
@@ -309,6 +314,22 @@ namespace RT64 {
             }
 
             deviceDescription = device->getDescription();
+        }
+
+        // A GPU that lost its Direct3D 12 device soon after an earlier run made it, with the driver it still has, gets Vulkan
+        // from the start (rememberLostD3D12()), and Direct3D 12 again if there is no Vulkan device.
+        if ((userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12) &&
+            !d3d12Left && d3d12LostBefore(deviceDescription))
+        {
+            std::unique_ptr<RenderInterface> vulkanInterface = CreateVulkanInterfaceWrapper(appWindow->windowHandle);
+            std::unique_ptr<RenderDevice> vulkanDevice = (vulkanInterface != nullptr) ? vulkanInterface->createDevice() : nullptr;
+            if (vulkanDevice != nullptr) {
+                fprintf(stderr, "RT64: Direct3D 12 lost its device on this GPU and driver in an earlier run (rt64-d3d12-lost.txt); using Vulkan.\n");
+                device = std::move(vulkanDevice);
+                renderInterface = std::move(vulkanInterface);
+                chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
+                deviceDescription = device->getDescription();
+            }
         }
 
         // Detect if the application should use HDR framebuffers or not.
@@ -544,6 +565,8 @@ namespace RT64 {
         workloadQueue->waitForWorkloadId(state->workloadId);
 #   endif
 
+        deviceMadeTime = std::chrono::steady_clock::now();
+        deviceReplacedLost = replacingDevice;
         return SetupResult::Success;
     }
 
@@ -901,7 +924,38 @@ namespace RT64 {
     // GPU hung in a race, lost each replacement within seconds and showed a frozen picture, which the window's close,
     // asking first in a prompt drawn on it, couldn't end. The game ends instead, with a message box saying why and what
     // may help. A page's browser decides this for itself (plume's plume_webgpu_device.js).
+    //
+    // With the graphics API on Automatic, a Direct3D 12 device lost that soon after it was made, the first one included,
+    // is replaced by a Vulkan one instead: a Windows player's Mario Party Trinity hung an AMD GPU (DXGI_ERROR_DEVICE_HUNG)
+    // in its first frames, at every start. The GPU and its driver are remembered first, so the next start goes to Vulkan
+    // without a hang, even if Vulkan can't draw in a window Direct3D 12 has drawn in. Another driver version gets
+    // Direct3D 12 again.
     static const int ReplacedDeviceLostForGoodSeconds = 60;
+
+    static std::string lostD3D12Record(const RenderDeviceDescription &description) {
+        char driverVersion[32];
+        snprintf(driverVersion, sizeof(driverVersion), " 0x%" PRIx64, description.driverVersion);
+        return description.name + driverVersion;
+    }
+
+    void Application::rememberLostD3D12(const RenderDeviceDescription &description) {
+        if (userPaths.isEmpty() || !checkDirectoryCreated(userPaths.dataPath)) {
+            return;
+        }
+
+        std::ofstream recordStream(userPaths.lostD3D12Path, std::ios_base::out);
+        recordStream << lostD3D12Record(description) << "\n";
+    }
+
+    bool Application::d3d12LostBefore(const RenderDeviceDescription &description) const {
+        if (userPaths.isEmpty()) {
+            return false;
+        }
+
+        std::ifstream recordStream(userPaths.lostD3D12Path, std::ios_base::in);
+        std::string record;
+        return std::getline(recordStream, record) && (record == lostD3D12Record(description));
+    }
 
     void Application::endForLostDevice(const char *reason) {
         fprintf(stderr, "RT64: %s; the game ends.\n", reason);
@@ -948,9 +1002,15 @@ namespace RT64 {
 
     void Application::replaceLostDevice() {
 #   ifndef __EMSCRIPTEN__
-        if (lostDeviceReplacedTime.has_value()) {
-            const auto age = std::chrono::steady_clock::now() - *lostDeviceReplacedTime;
-            if (age < std::chrono::seconds(ReplacedDeviceLostForGoodSeconds)) {
+        const auto age = std::chrono::steady_clock::now() - deviceMadeTime;
+        if (age < std::chrono::seconds(ReplacedDeviceLostForGoodSeconds)) {
+            if ((userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12) && !d3d12Left) {
+                fprintf(stderr, "RT64: the Direct3D 12 device was lost %d s after it was made; going on with Vulkan.\n",
+                    int(std::chrono::duration_cast<std::chrono::seconds>(age).count()));
+                rememberLostD3D12(device->getDescription());
+                d3d12Left = true;
+            }
+            else if (deviceReplacedLost) {
                 char reason[128];
                 snprintf(reason, sizeof(reason), "the graphics device that replaced a lost one was lost too, %d s after it was made",
                     int(std::chrono::duration_cast<std::chrono::seconds>(age).count()));
@@ -974,7 +1034,6 @@ namespace RT64 {
         }
 
         state->displayListReads = displayListReads;
-        lostDeviceReplacedTime = std::chrono::steady_clock::now();
         fprintf(stderr, "RT64: going on with the new device.\n");
     }
 

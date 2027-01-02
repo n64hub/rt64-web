@@ -145,8 +145,11 @@ namespace RT64 {
         uint32_t threadsAvailable;
         uint32_t setupThreadId = 0;
         bool replacingDevice = false;
-        // When replaceLostDevice() last set up a device in place of a lost one; nothing until it first does.
-        std::optional<std::chrono::steady_clock::time_point> lostDeviceReplacedTime;
+        // When setup() last made the device, and whether it replaced a lost one.
+        std::chrono::steady_clock::time_point deviceMadeTime;
+        bool deviceReplacedLost = false;
+        // With the graphics API on Automatic, Direct3D 12 was left for Vulkan (replaceLostDevice()).
+        bool d3d12Left = false;
         ProfilingTimer dlApiProfiler = ProfilingTimer(120);
         ProfilingTimer screenApiProfiler = ProfilingTimer(120);
 
@@ -174,6 +177,8 @@ namespace RT64 {
         void updateMultisampling();
         void end();
         void replaceLostDevice();
+        void rememberLostD3D12(const RenderDeviceDescription &description);
+        bool d3d12LostBefore(const RenderDeviceDescription &description) const;
         [[noreturn]] void endForLostDevice(const char *reason);
         void memoryPutBack(const std::vector<uint32_t> &droppedFramebuffers);
         void presentNextScreen();
