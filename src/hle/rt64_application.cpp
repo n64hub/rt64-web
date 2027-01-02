@@ -302,6 +302,22 @@ namespace RT64 {
                 }
             }
         }
+
+        // A GPU that lost its Direct3D 12 device soon after an earlier run made it, with the driver it still has, gets Vulkan
+        // from the start (rememberLostD3D12()), and Direct3D 12 again if there is no Vulkan device.
+        if ((userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12) &&
+            !forceVulkanForCompatibility && !d3d12Left && d3d12LostBefore(deviceDescription))
+        {
+            std::unique_ptr<RenderInterface> vulkanInterface = CreateVulkanInterfaceWrapper(appWindow->windowHandle);
+            std::unique_ptr<RenderDevice> vulkanDevice = (vulkanInterface != nullptr) ? vulkanInterface->createDevice() : nullptr;
+            if (vulkanDevice != nullptr) {
+                fprintf(stderr, "RT64: Direct3D 12 lost its device on this GPU and driver in an earlier run (rt64-d3d12-lost.txt); using Vulkan.\n");
+                device = std::move(vulkanDevice);
+                renderInterface = std::move(vulkanInterface);
+                chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
+                deviceDescription = device->getDescription();
+            }
+        }
         
         if (forceVulkanForCompatibility) {
             fprintf(stdout, "Falling back to Vulkan due to device workaround.\n");
@@ -323,22 +339,6 @@ namespace RT64 {
             }
 
             deviceDescription = device->getDescription();
-        }
-
-        // A GPU that lost its Direct3D 12 device soon after an earlier run made it, with the driver it still has, gets Vulkan
-        // from the start (rememberLostD3D12()), and Direct3D 12 again if there is no Vulkan device.
-        if ((userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic) && (chosenGraphicsAPI == UserConfiguration::GraphicsAPI::D3D12) &&
-            !d3d12Left && d3d12LostBefore(deviceDescription))
-        {
-            std::unique_ptr<RenderInterface> vulkanInterface = CreateVulkanInterfaceWrapper(appWindow->windowHandle);
-            std::unique_ptr<RenderDevice> vulkanDevice = (vulkanInterface != nullptr) ? vulkanInterface->createDevice() : nullptr;
-            if (vulkanDevice != nullptr) {
-                fprintf(stderr, "RT64: Direct3D 12 lost its device on this GPU and driver in an earlier run (rt64-d3d12-lost.txt); using Vulkan.\n");
-                device = std::move(vulkanDevice);
-                renderInterface = std::move(vulkanInterface);
-                chosenGraphicsAPI = UserConfiguration::GraphicsAPI::Vulkan;
-                deviceDescription = device->getDescription();
-            }
         }
 
         // Detect if the application should use HDR framebuffers or not.
